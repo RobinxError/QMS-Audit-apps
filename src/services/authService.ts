@@ -921,19 +921,6 @@ export async function adminSendVerificationOtp(
     const { ok, data } = await apiFetch(`/api/users/${userId}/send-verification`, {
       method: 'POST',
     });
-    try {
-  await emailjs.send(
-    'service_q1hdq8o',
-    'template_6hxuh7o',
-    {
-      to_email: 'user@example.com',
-      otp_code: '123456',
-    }
-  );
-} catch (error) {
-  console.error(error);
-    }
-    
     return {
       success: ok && !!data.success,
       message: data.message,

@@ -217,6 +217,7 @@ export interface LoginFlowResponse {
   success: boolean;
   session?: AuthSession;
   requiresEmailVerification?: boolean;
+  requiresLoginOtp?: boolean;
   requires2FA?: boolean;
   needs2FASetup?: boolean;
   twoFactorMethod?: 'none' | 'totp' | 'email';
@@ -225,6 +226,8 @@ export interface LoginFlowResponse {
   maskedEmail?: string;
   otpSent?: boolean;
   smtpConfigured?: boolean;
+  emailConfigured?: boolean;
+  emailService?: 'emailjs' | 'smtp' | 'none';
   expiresInSeconds?: number;
   message?: string;
   error?: string;
@@ -235,8 +238,12 @@ export async function fetchAuthStatus(): Promise<SecuritySystemStatus> {
   try {
     const { ok, data } = await apiFetch('/api/auth/status');
     if (ok && data.success) {
+      const emailConfigured =
+        typeof data.emailConfigured === 'boolean' ? data.emailConfigured : !!data.smtpConfigured;
       return {
         smtpConfigured: !!data.smtpConfigured,
+        emailConfigured,
+        emailService: data.emailService || (emailConfigured ? 'emailjs' : 'none'),
         requireAdminApproval: !!data.requireAdminApproval,
         requireEmailVerification: !!data.requireEmailVerification,
         enforceAdmin2FA: !!data.enforceAdmin2FA,
@@ -251,7 +258,9 @@ export async function fetchAuthStatus(): Promise<SecuritySystemStatus> {
   }
   return {
     smtpConfigured: false,
-    requireAdminApproval: true,
+    emailConfigured: false,
+    emailService: 'none',
+    requireAdminApproval: false,
     requireEmailVerification: true,
     enforceAdmin2FA: false,
     hasAnyAdmin: true,
@@ -403,6 +412,8 @@ export async function registerUserAccount(payload: {
       maskedEmail: data.maskedEmail,
       otpSent: !!data.otpSent,
       smtpConfigured: data.smtpConfigured,
+      emailConfigured: data.emailConfigured,
+      emailService: data.emailService,
       expiresInSeconds: data.expiresInSeconds,
       approvalPending: !!data.approvalRequired,
       message: data.message,
@@ -434,6 +445,7 @@ export async function loginWithCredentials(
     return {
       success: false,
       requiresEmailVerification: !!data.requiresEmailVerification,
+      requiresLoginOtp: !!data.requiresLoginOtp,
       requires2FA: !!data.requires2FA,
       needs2FASetup: !!data.needs2FASetup,
       twoFactorMethod: data.twoFactorMethod,
@@ -442,6 +454,9 @@ export async function loginWithCredentials(
       maskedEmail: data.maskedEmail,
       otpSent: data.otpSent,
       smtpConfigured: data.smtpConfigured,
+      emailConfigured: data.emailConfigured,
+      emailService: data.emailService,
+      expiresInSeconds: data.expiresInSeconds,
       message: data.message,
       error: data.error,
       remainingSeconds: data.remainingSeconds,
@@ -471,6 +486,8 @@ export async function adminLoginWithCredentials(
     }
     return {
       success: false,
+      requiresEmailVerification: !!data.requiresEmailVerification,
+      requiresLoginOtp: !!data.requiresLoginOtp,
       requires2FA: !!data.requires2FA,
       needs2FASetup: !!data.needs2FASetup,
       twoFactorMethod: data.twoFactorMethod,
@@ -478,6 +495,9 @@ export async function adminLoginWithCredentials(
       maskedEmail: data.maskedEmail,
       otpSent: data.otpSent,
       smtpConfigured: data.smtpConfigured,
+      emailConfigured: data.emailConfigured,
+      emailService: data.emailService,
+      expiresInSeconds: data.expiresInSeconds,
       message: data.message,
       error: data.error,
       remainingSeconds: data.remainingSeconds,
@@ -524,7 +544,16 @@ export async function verifyEmailOtpCode(
 
 export async function resendEmailOtpCode(
   preAuthToken: string
-): Promise<{ success: boolean; message?: string; error?: string; expiresInSeconds?: number; retryAfterSeconds?: number; smtpConfigured?: boolean }> {
+): Promise<{
+  success: boolean;
+  message?: string;
+  error?: string;
+  expiresInSeconds?: number;
+  retryAfterSeconds?: number;
+  smtpConfigured?: boolean;
+  emailConfigured?: boolean;
+  emailService?: 'emailjs' | 'smtp' | 'none';
+}> {
   try {
     const { ok, data } = await apiFetch('/api/auth/resend-email-otp', {
       method: 'POST',
@@ -537,9 +566,70 @@ export async function resendEmailOtpCode(
       expiresInSeconds: data.expiresInSeconds,
       retryAfterSeconds: data.retryAfterSeconds,
       smtpConfigured: data.smtpConfigured,
+      emailConfigured: data.emailConfigured,
+      emailService: data.emailService,
     };
   } catch (err: any) {
     return { success: false, error: err.message || 'Failed to resend code.' };
+  }
+}
+
+export async function verifyLoginOtpCode(
+  preAuthToken: string,
+  code: string
+): Promise<LoginFlowResponse> {
+  try {
+    const { ok, data } = await apiFetch('/api/auth/verify-login-otp', {
+      method: 'POST',
+      body: JSON.stringify({ preAuthToken, code }),
+    });
+    if (ok && data.success && data.user) {
+      return {
+        success: true,
+        session: {
+          user: data.user,
+          expiresAt: data.expiresAt || new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+        },
+      };
+    }
+    return {
+      success: false,
+      error: data.error || 'Invalid or expired login verification code.',
+    };
+  } catch (err: any) {
+    return { success: false, error: err.message || 'Login verification failed.' };
+  }
+}
+
+export async function resendLoginOtpCode(
+  preAuthToken: string
+): Promise<{
+  success: boolean;
+  message?: string;
+  error?: string;
+  expiresInSeconds?: number;
+  retryAfterSeconds?: number;
+  smtpConfigured?: boolean;
+  emailConfigured?: boolean;
+  emailService?: 'emailjs' | 'smtp' | 'none';
+}> {
+  try {
+    const { ok, data } = await apiFetch('/api/auth/resend-login-otp', {
+      method: 'POST',
+      body: JSON.stringify({ preAuthToken }),
+    });
+    return {
+      success: ok && !!data.success,
+      message: data.message,
+      error: data.error,
+      expiresInSeconds: data.expiresInSeconds,
+      retryAfterSeconds: data.retryAfterSeconds,
+      smtpConfigured: data.smtpConfigured,
+      emailConfigured: data.emailConfigured,
+      emailService: data.emailService,
+    };
+  } catch (err: any) {
+    return { success: false, error: err.message || 'Failed to resend login code.' };
   }
 }
 

@@ -445,6 +445,8 @@ export interface SecurityActivityLog {
 
 export interface SecuritySystemStatus {
   smtpConfigured: boolean;
+  emailConfigured?: boolean;
+  emailService?: 'emailjs' | 'smtp' | 'none';
   requireAdminApproval: boolean;
   requireEmailVerification: boolean;
   enforceAdmin2FA: boolean;

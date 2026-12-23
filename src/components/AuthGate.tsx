@@ -50,6 +50,8 @@ import {
   loginWithCredentials,
   verifyEmailOtpCode,
   resendEmailOtpCode,
+  verifyLoginOtpCode,
+  resendLoginOtpCode,
   requestPasswordResetOtp,
   confirmPasswordResetWithOtp,
   verifyShareLink,
@@ -70,6 +72,7 @@ type AuthScreen =
   | 'forgot'
   | 'reset-otp'
   | 'verify-email'
+  | 'verify-login'
   | 'bootstrap-admin'
   | 'bootstrap-verify';
 
@@ -303,8 +306,27 @@ export const AuthGate: React.FC<AuthGateProps> = ({
         return;
       }
 
-      if (typeof res.smtpConfigured === 'boolean') {
+      if (typeof res.emailConfigured === 'boolean') {
+        setSmtpConfigured(res.emailConfigured);
+      } else if (typeof res.smtpConfigured === 'boolean') {
         setSmtpConfigured(res.smtpConfigured);
+      }
+
+      if (res.requiresLoginOtp && res.preAuthToken) {
+        setPreAuthToken(res.preAuthToken);
+        setMaskedEmail(res.maskedEmail || '');
+        setPassword('');
+        setOtpCode('');
+        setOtpExpiresIn(res.expiresInSeconds || 300);
+        setResendCooldown(res.otpSent ? 60 : 0);
+        setScreen('verify-login');
+        setSuccessMessage(
+          res.message ||
+            (language === 'EN'
+              ? 'A 6-digit login verification code has been sent to your email.'
+              : 'আপনার ইমেইলে ৬-সংখ্যার লগইন ভেরিফিকেশন কোড পাঠানো হয়েছে।')
+        );
+        return;
       }
 
       if (res.requiresEmailVerification && res.preAuthToken) {
@@ -381,13 +403,14 @@ export const AuthGate: React.FC<AuthGateProps> = ({
         setOtpCode('');
         setOtpExpiresIn(res.expiresInSeconds || 300);
         setResendCooldown(res.otpSent ? 60 : 0);
-        setSmtpConfigured(res.smtpConfigured !== false);
+        setSmtpConfigured(res.emailConfigured !== false && res.smtpConfigured !== false);
         setScreen('verify-email');
         if (res.otpSent) {
-          setSuccessMessage(res.message || 'Verification code sent.');
+          setSuccessMessage(res.message || 'Verification code sent via EmailJS.');
         } else {
           setErrorMessage(
-            res.message || 'Account created, but email service (SMTP) is not configured yet.'
+            res.message ||
+              'Account created, but EmailJS is not configured yet (set EMAILJS_SERVICE_ID, EMAILJS_TEMPLATE_ID, and EMAILJS_PUBLIC_KEY in environment variables).'
           );
         }
       } else {
@@ -443,6 +466,53 @@ export const AuthGate: React.FC<AuthGateProps> = ({
         setSuccessMessage(res.message || 'A new verification code has been emailed.');
       } else {
         setErrorMessage(res.error || 'Could not resend verification code.');
+        if (res.retryAfterSeconds) setResendCooldown(res.retryAfterSeconds);
+      }
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleVerifyLoginOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    resetMessages();
+    if (otpCode.length !== 6) {
+      setErrorMessage(
+        language === 'EN'
+          ? 'Please enter the complete 6-digit login verification code.'
+          : 'সম্পূর্ণ ৬-সংখ্যার লগইন ভেরিফিকেশন কোডটি লিখুন।'
+      );
+      return;
+    }
+    setIsSubmitting(true);
+    try {
+      const res = await verifyLoginOtpCode(preAuthToken, otpCode);
+      if (res.success && res.session) {
+        setSession(res.session);
+        setOtpCode('');
+        setPreAuthToken('');
+        setLockoutRemaining(null);
+      } else {
+        setErrorMessage(res.error || 'Invalid or expired login verification code.');
+      }
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleResendLoginOtp = async () => {
+    if (resendCooldown > 0) return;
+    resetMessages();
+    setIsSubmitting(true);
+    try {
+      const res = await resendLoginOtpCode(preAuthToken);
+      if (res.success) {
+        setOtpExpiresIn(res.expiresInSeconds || 300);
+        setResendCooldown(60);
+        setOtpCode('');
+        setSuccessMessage(res.message || 'A new login verification code has been emailed.');
+      } else {
+        setErrorMessage(res.error || 'Could not resend login verification code.');
         if (res.retryAfterSeconds) setResendCooldown(res.retryAfterSeconds);
       }
     } finally {
@@ -1218,7 +1288,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                       <form onSubmit={handleBootstrapInitNew} className="space-y-3">
                         {!smtpConfigured && (
                           <div className="p-2.5 bg-red-50 border border-red-200 rounded-xl text-[11px] text-red-900">
-                            Email delivery (SMTP) is not configured yet. Configure SMTP first or use Promote Existing.
+                            EmailJS is not configured yet (set EMAILJS_SERVICE_ID, EMAILJS_TEMPLATE_ID, and EMAILJS_PUBLIC_KEY in environment variables). Configure EmailJS first or use Promote Existing.
                           </div>
                         )}
                         <div>
@@ -1517,7 +1587,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                   <form onSubmit={handleRegister} className="space-y-3">
                     {!smtpConfigured && (
                       <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-xl text-[11px] text-amber-900">
-                        Email delivery (SMTP) is not configured yet on the server. New accounts will need administrator verification until SMTP is enabled.
+                        EmailJS is not configured yet (set EMAILJS_SERVICE_ID, EMAILJS_TEMPLATE_ID, and EMAILJS_PUBLIC_KEY in environment variables). OTP emails will start sending once EmailJS is enabled.
                       </div>
                     )}
 
@@ -1608,8 +1678,8 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                       </select>
                       <p className="text-[10px] text-slate-500 mt-1">
                         {language === 'EN'
-                          ? 'Final role assignment and account activation require Primary Super Admin approval after email verification.'
-                          : 'ইমেইল যাচাইয়ের পর সুপার অ্যাডমিনের অনুমোদনের মাধ্যমে চূড়ান্ত রোল ও অ্যাকাউন্ট সক্রিয় হবে।'}
+                          ? 'Verify the 6-digit EmailJS code sent to your email to activate your account and sign in automatically.'
+                          : 'ইমেইলে পাঠানো ৬-সংখ্যার EmailJS কোড যাচাই করলেই আপনার অ্যাকাউন্ট স্বয়ংক্রিয়ভাবে সক্রিয় ও লগইন হবে।'}
                       </p>
                     </div>
 
@@ -1729,6 +1799,73 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                     >
                       <ArrowLeft className="w-3.5 h-3.5" />
                       <span>Back to Sign In</span>
+                    </button>
+                  </form>
+                ) : screen === 'verify-login' ? (
+                  <form onSubmit={handleVerifyLoginOtp} className="space-y-4">
+                    <div className="text-center space-y-1">
+                      <div className="w-11 h-11 rounded-2xl bg-blue-50 text-blue-700 border border-blue-200 flex items-center justify-center mx-auto mb-2">
+                        <KeyRound className="w-5 h-5" />
+                      </div>
+                      <h3 className="text-base font-extrabold text-slate-900">
+                        {language === 'EN' ? 'Confirm Sign-In OTP' : 'লগইন OTP যাচাই করুন'}
+                      </h3>
+                      <p className="text-xs text-slate-600">
+                        {language === 'EN'
+                          ? 'Enter the 6-digit login code sent to '
+                          : 'পাঠানো ৬ সংখ্যার লগইন কোডটি লিখুন: '}
+                        <span className="font-mono font-bold text-slate-900">{maskedEmail}</span>
+                      </p>
+                    </div>
+
+                    <OtpInput value={otpCode} onChange={setOtpCode} disabled={isSubmitting} autoFocus error={!!errorMessage} />
+
+                    <div className="flex items-center justify-between text-xs">
+                      <span className={`flex items-center space-x-1 font-mono tabular-nums ${otpExpiresIn > 0 ? 'text-slate-600' : 'text-red-600 font-bold'}`}>
+                        <Clock className="w-3.5 h-3.5" />
+                        <span>
+                          {otpExpiresIn > 0 ? `Expires ${formatTimer(otpExpiresIn)}` : 'Code expired'}
+                        </span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleResendLoginOtp}
+                        disabled={resendCooldown > 0 || isSubmitting}
+                        className="flex items-center space-x-1 font-bold text-blue-700 hover:text-blue-900 disabled:text-slate-400"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span className="tabular-nums">
+                          {resendCooldown > 0 ? `Resend (${resendCooldown}s)` : 'Resend Code'}
+                        </span>
+                      </button>
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={isSubmitting || otpCode.length !== 6}
+                      className="w-full py-2.5 px-4 bg-[#1554e6] hover:bg-[#1044c2] disabled:opacity-50 text-white text-sm font-bold rounded-xl min-h-[44px]"
+                    >
+                      {isSubmitting
+                        ? language === 'EN'
+                          ? 'Verifying...'
+                          : 'যাচাই হচ্ছে...'
+                        : language === 'EN'
+                        ? 'Verify & Sign In'
+                        : 'যাচাই ও সাইন ইন'}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setScreen('login');
+                        setOtpCode('');
+                        setPreAuthToken('');
+                        resetMessages();
+                      }}
+                      className="w-full py-2 text-xs text-slate-600 hover:text-slate-900 flex items-center justify-center space-x-1"
+                    >
+                      <ArrowLeft className="w-3.5 h-3.5" />
+                      <span>{language === 'EN' ? 'Back to Sign In' : 'সাইন ইনে ফিরে যান'}</span>
                     </button>
                   </form>
                 ) : screen === 'forgot' ? (

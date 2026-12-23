@@ -567,12 +567,12 @@ export const AccessManagementModal: React.FC<AccessManagementModalProps> = ({
                   </div>
                 </div>
 
-                {/* SMTP Status Warning */}
+                {/* EmailJS Status Warning */}
                 {overview && !overview.smtpConfigured && (
                   <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 flex items-start space-x-2">
                     <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                     <div>
-                      <strong>SMTP Email Not Configured:</strong> Configure <code className="font-mono">SMTP_HOST</code>, <code className="font-mono">SMTP_USER</code>, and <code className="font-mono">SMTP_PASS</code> in server environment variables to send 6-digit OTP verification emails automatically.
+                      <strong>EmailJS Not Configured:</strong> Configure <code className="font-mono">EMAILJS_SERVICE_ID</code>, <code className="font-mono">EMAILJS_TEMPLATE_ID</code>, and <code className="font-mono">EMAILJS_PUBLIC_KEY</code> in server environment variables to send 6-digit registration and login OTP emails automatically.
                     </div>
                   </div>
                 )}
@@ -584,8 +584,8 @@ export const AccessManagementModal: React.FC<AccessManagementModalProps> = ({
                     <span className="font-mono font-bold text-emerald-700">Enabled</span>
                   </div>
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-slate-800">Login OTP / Authenticator / 2FA</span>
-                    <span className="font-mono font-bold text-slate-600">Disabled</span>
+                    <span className="font-semibold text-slate-800">Login Email OTP (EmailJS)</span>
+                    <span className="font-mono font-bold text-emerald-700">Enabled</span>
                   </div>
                 </div>
 

@@ -39,6 +39,8 @@ import {
   encryptTotpSecret,
   decryptTotpSecret,
   isSmtpConfigured,
+  isEmailServiceConfigured,
+  getActiveEmailProvider,
   sendOtpEmail,
   sendSecurityAlertEmail,
   setSessionCookie,
@@ -986,11 +988,15 @@ app.post('/api/settings', requireAuth, (req, res) => {
 app.get('/api/auth/status', (_req, res) => {
   const hasAnyAdmin = serverUsers.some((u) => isSuperAdminRole(u.role) && u.status === 'Active');
   const bootstrapCompleted = isBootstrapCompleted();
+  const emailConfigured = isEmailServiceConfigured();
+  const emailService = getActiveEmailProvider();
   res.json({
     success: true,
-    smtpConfigured: isSmtpConfigured(),
+    emailConfigured,
+    emailService,
+    smtpConfigured: emailConfigured,
     requireEmailVerification: true,
-    requireAdminApproval: true,
+    requireAdminApproval: false,
     enforceAdmin2FA: false,
     hasAnyAdmin,
     bootstrapCompleted,
@@ -1058,12 +1064,14 @@ app.post('/api/auth/bootstrap/init', async (req, res) => {
       return res.status(400).json({ success: false, error: strength.error });
     }
 
-    if (!isSmtpConfigured()) {
+    if (!isEmailServiceConfigured()) {
       return res.status(503).json({
         success: false,
+        emailConfigured: false,
+        emailService: 'none',
         smtpConfigured: false,
         error:
-          'Email verification (SMTP) must be configured before creating a new Primary Super Admin account. Configure SMTP settings or promote an already verified account instead.',
+          'EmailJS must be configured (EMAILJS_SERVICE_ID, EMAILJS_TEMPLATE_ID, EMAILJS_PUBLIC_KEY) before creating a new Primary Super Admin account. Configure EmailJS or promote an already verified account instead.',
       });
     }
 
@@ -1184,8 +1192,10 @@ app.post('/api/auth/bootstrap/init', async (req, res) => {
     if (!mail.sent) {
       return res.status(503).json({
         success: false,
+        emailConfigured: mail.emailConfigured,
+        emailService: mail.provider,
         smtpConfigured: mail.smtpConfigured,
-        error: mail.error || 'Could not send verification email. Please check SMTP configuration.',
+        error: mail.error || 'Could not send verification email via EmailJS.',
       });
     }
 
@@ -1197,6 +1207,8 @@ app.post('/api/auth/bootstrap/init', async (req, res) => {
       maskedEmail: maskEmail(candidate.email),
       expiresInSeconds: otp.expiresInSeconds,
       otpSent: true,
+      emailConfigured: true,
+      emailService: mail.provider,
       smtpConfigured: true,
       message: `A 6-digit verification code has been sent to ${maskEmail(candidate.email)}. Enter it below to finalize Primary Super Admin initialization.`,
     });
@@ -1470,7 +1482,7 @@ app.post('/api/auth/register', async (req, res) => {
     const existingRegIds = new Set(serverUsers.map((u) => u.registrationId || u.id));
     const registrationId = generateRegistrationId(existingRegIds);
 
-    // Self-registered accounts ALWAYS start Pending until BOTH email OTP verification AND Super Admin approval
+    // Self-registered accounts start Pending until 6-digit EmailJS OTP verification succeeds (no manual approval required)
     const newUser: StoredUserRecord = {
       id: 'usr-' + crypto.randomBytes(6).toString('hex'),
       registrationId,
@@ -1506,7 +1518,7 @@ app.post('/api/auth/register', async (req, res) => {
       role: newUser.role,
       loginType: 'register',
       status: 'otp_pending',
-      reason: `Registered (${registrationId}), awaiting email OTP & Super Admin approval`,
+      reason: `Registered (${registrationId}), awaiting EmailJS OTP verification`,
       ip,
       userAgent,
     });
@@ -1517,7 +1529,7 @@ app.post('/api/auth/register', async (req, res) => {
       ip,
     });
 
-    // Generate hashed 6-digit OTP and send via SMTP
+    // Generate hashed 6-digit OTP and send via EmailJS
     const otp = createHashedOtp({
       email: newUser.email,
       purpose: 'email_verify',
@@ -1537,16 +1549,18 @@ app.post('/api/auth/register', async (req, res) => {
       success: true,
       registrationId,
       requiresEmailVerification: true,
-      approvalRequired: true,
+      approvalRequired: false,
       preAuthToken,
       maskedEmail: maskEmail(newUser.email),
       expiresInSeconds: otp.expiresInSeconds,
       otpSent: mailResult.sent,
+      emailConfigured: mailResult.emailConfigured,
+      emailService: mailResult.provider,
       smtpConfigured: mailResult.smtpConfigured,
       message: mailResult.sent
-        ? `Account created! A 6-digit verification code has been sent to ${maskEmail(newUser.email)}. After verifying your email, your account will await Super Admin approval.`
+        ? `Account created! A 6-digit verification code has been sent to ${maskEmail(newUser.email)} via EmailJS. Enter the code to activate and sign in immediately.`
         : mailResult.error ||
-          'Account created, but email delivery (SMTP) is not configured yet. Please contact a Super Admin.',
+          'Account created, but EmailJS is not configured yet. Please set EMAILJS_SERVICE_ID, EMAILJS_TEMPLATE_ID, and EMAILJS_PUBLIC_KEY in environment variables.',
     });
   } catch (err: any) {
     console.error('Register error:', err);
@@ -1665,6 +1679,31 @@ app.post('/api/auth/login', async (req, res) => {
     // Block login until Registration Email Verification is completed
     if (!user.emailVerified) {
       const preAuthToken = createPreAuthToken({ userId: user.id, purpose: 'email_verify', ip });
+      let otpSent = false;
+      let expiresInSeconds = 300;
+      const emailConfigured = isEmailServiceConfigured();
+      const emailService = getActiveEmailProvider();
+
+      if (emailConfigured) {
+        const sendLimit = checkOtpSendRateLimit(`${user.email.toLowerCase()}:email_verify`);
+        if (sendLimit.allowed) {
+          const otp = createHashedOtp({
+            email: user.email,
+            purpose: 'email_verify',
+            userId: user.id,
+            ip,
+          });
+          expiresInSeconds = otp.expiresInSeconds;
+          const mail = await sendOtpEmail({
+            to: user.email,
+            recipientName: user.fullName,
+            code: otp.code,
+            purpose: 'email_verify',
+            factoryName: APP_NAME,
+          });
+          otpSent = mail.sent;
+        }
+      }
 
       recordLoginHistory({
         userId: user.id,
@@ -1672,7 +1711,7 @@ app.post('/api/auth/login', async (req, res) => {
         email: user.email,
         role: user.role,
         loginType: 'standard',
-        status: 'blocked',
+        status: 'otp_pending',
         reason: 'Registration email not yet verified',
         ip,
         userAgent,
@@ -1683,12 +1722,18 @@ app.post('/api/auth/login', async (req, res) => {
         requiresEmailVerification: true,
         preAuthToken,
         maskedEmail: maskEmail(user.email),
-        smtpConfigured: isSmtpConfigured(),
-        error: 'Your email is not verified yet. Please verify your registration email code first.',
+        expiresInSeconds,
+        otpSent,
+        emailConfigured,
+        emailService,
+        smtpConfigured: emailConfigured,
+        error: otpSent
+          ? `Your email is not verified yet. A new 6-digit verification code has been sent to ${maskEmail(user.email)}.`
+          : 'Your email is not verified yet. Please verify your registration email code first.',
       });
     }
 
-    // Block login if rejected by Super Admin
+    // Block login if explicitly rejected by Super Admin
     if (user.approvalStatus === 'Rejected' || user.status === 'Rejected') {
       recordLoginHistory({
         userId: user.id,
@@ -1709,29 +1754,90 @@ app.post('/api/auth/login', async (req, res) => {
       });
     }
 
-    // Block login until Super Admin approves the verified registration
-    if (user.approvalStatus === 'Pending' || user.status === 'Pending') {
-      recordLoginHistory({
-        userId: user.id,
-        username: user.username,
-        email: user.email,
-        role: user.role,
-        loginType: 'standard',
-        status: 'blocked',
-        reason: 'Pending Super Admin approval',
-        ip,
-        userAgent,
-      });
-      return res.status(403).json({
+    // Ensure legacy email-verified accounts are no longer blocked by removed manual approval
+    if (user.approvalStatus !== 'Approved' || user.status === 'Pending') {
+      user.approvalStatus = 'Approved';
+      user.status = 'Active';
+      user.approvedBy = user.approvedBy || 'EmailJS OTP Verification';
+      user.approvedAt = user.approvedAt || new Date().toISOString();
+      saveUsersToDisk(serverUsers);
+    }
+
+    // Send 6-digit Login OTP via EmailJS before issuing session cookie
+    if (!isEmailServiceConfigured()) {
+      return res.status(503).json({
         success: false,
-        approvalPending: true,
+        emailConfigured: false,
+        emailService: 'none',
+        smtpConfigured: false,
         error:
-          'Your email is verified, and your account is currently Pending Super Admin Approval. You will be able to sign in once approved.',
+          'EmailJS is not configured yet. Please set EMAILJS_SERVICE_ID, EMAILJS_TEMPLATE_ID, and EMAILJS_PUBLIC_KEY in server environment variables to send login OTP codes.',
       });
     }
 
-    // Verified, Approved & Active user signs in immediately
-    return issueFullSession(req, res, user, isSuperAdminRole(user.role) ? 'admin' : 'standard');
+    const sendLimit = checkOtpSendRateLimit(`${user.email.toLowerCase()}:login_verify`);
+    if (!sendLimit.allowed) {
+      return res.status(429).json({
+        success: false,
+        retryAfterSeconds: sendLimit.retryAfterSeconds,
+        error: sendLimit.error,
+      });
+    }
+
+    const loginPreAuthToken = createPreAuthToken({
+      userId: user.id,
+      purpose: 'login_verify',
+      ip,
+    });
+    const loginOtp = createHashedOtp({
+      email: user.email,
+      purpose: 'login_verify',
+      userId: user.id,
+      ip,
+    });
+    const loginMail = await sendOtpEmail({
+      to: user.email,
+      recipientName: user.fullName,
+      code: loginOtp.code,
+      purpose: 'login_verify',
+      factoryName: APP_NAME,
+    });
+
+    if (!loginMail.sent) {
+      consumePreAuthToken(loginPreAuthToken);
+      return res.status(503).json({
+        success: false,
+        emailConfigured: loginMail.emailConfigured,
+        emailService: loginMail.provider,
+        smtpConfigured: loginMail.smtpConfigured,
+        error: loginMail.error || 'Failed to send login verification code via EmailJS.',
+      });
+    }
+
+    recordLoginHistory({
+      userId: user.id,
+      username: user.username,
+      email: user.email,
+      role: user.role,
+      loginType: isSuperAdminRole(user.role) ? 'admin' : 'standard',
+      status: 'otp_pending',
+      reason: `Login OTP sent via ${loginMail.provider}`,
+      ip,
+      userAgent,
+    });
+
+    return res.json({
+      success: false,
+      requiresLoginOtp: true,
+      preAuthToken: loginPreAuthToken,
+      maskedEmail: maskEmail(user.email),
+      expiresInSeconds: loginOtp.expiresInSeconds,
+      otpSent: true,
+      emailConfigured: true,
+      emailService: loginMail.provider,
+      smtpConfigured: true,
+      message: `A 6-digit login verification code has been sent to ${maskEmail(user.email)}. Enter the code to sign in.`,
+    });
   } catch (err: any) {
     console.error('Login error:', err);
     return res.status(500).json({ success: false, error: 'Authentication error. Please try again.' });
@@ -1879,12 +1985,75 @@ app.post('/api/auth/admin-login', async (req, res) => {
         requiresEmailVerification: true,
         preAuthToken,
         maskedEmail: maskEmail(user.email),
+        emailConfigured: isEmailServiceConfigured(),
+        emailService: getActiveEmailProvider(),
         smtpConfigured: isSmtpConfigured(),
         error: 'Your email is not verified yet. Please verify your registration email code first.',
       });
     }
 
-    return issueFullSession(req, res, user, 'admin');
+    if (!isEmailServiceConfigured()) {
+      return res.status(503).json({
+        success: false,
+        emailConfigured: false,
+        emailService: 'none',
+        smtpConfigured: false,
+        error:
+          'EmailJS is not configured yet. Please set EMAILJS_SERVICE_ID, EMAILJS_TEMPLATE_ID, and EMAILJS_PUBLIC_KEY in server environment variables.',
+      });
+    }
+
+    const adminSendLimit = checkOtpSendRateLimit(`${user.email.toLowerCase()}:login_verify`);
+    if (!adminSendLimit.allowed) {
+      return res.status(429).json({
+        success: false,
+        retryAfterSeconds: adminSendLimit.retryAfterSeconds,
+        error: adminSendLimit.error,
+      });
+    }
+
+    const adminPreAuthToken = createPreAuthToken({
+      userId: user.id,
+      purpose: 'login_verify',
+      ip,
+    });
+    const adminOtp = createHashedOtp({
+      email: user.email,
+      purpose: 'login_verify',
+      userId: user.id,
+      ip,
+    });
+    const adminMail = await sendOtpEmail({
+      to: user.email,
+      recipientName: user.fullName,
+      code: adminOtp.code,
+      purpose: 'login_verify',
+      factoryName: APP_NAME,
+    });
+
+    if (!adminMail.sent) {
+      consumePreAuthToken(adminPreAuthToken);
+      return res.status(503).json({
+        success: false,
+        emailConfigured: adminMail.emailConfigured,
+        emailService: adminMail.provider,
+        smtpConfigured: adminMail.smtpConfigured,
+        error: adminMail.error || 'Failed to send login verification code via EmailJS.',
+      });
+    }
+
+    return res.json({
+      success: false,
+      requiresLoginOtp: true,
+      preAuthToken: adminPreAuthToken,
+      maskedEmail: maskEmail(user.email),
+      expiresInSeconds: adminOtp.expiresInSeconds,
+      otpSent: true,
+      emailConfigured: true,
+      emailService: adminMail.provider,
+      smtpConfigured: true,
+      message: `A 6-digit login verification code has been sent to ${maskEmail(user.email)}.`,
+    });
   } catch (err: any) {
     console.error('Admin login error:', err);
     return res.status(500).json({ success: false, error: 'Admin login failed.' });
@@ -1940,54 +2109,33 @@ app.post('/api/auth/verify-email-otp', (req, res) => {
 
     user.emailVerified = true;
     user.emailVerifiedAt = new Date().toISOString();
-    // Enforce Super Admin approval workflow: verified new users stay Pending until approved
-    if (user.approvalStatus !== 'Approved') {
-      user.approvalStatus = 'Pending';
-      user.status = 'Pending';
-      saveUsersToDisk(serverUsers);
-      consumePreAuthToken(preAuthToken);
-
-      createSecurityAlert({
-        severity: 'info',
-        type: 'approval_changed',
-        title: 'New Registration Pending Approval',
-        message: `User "${user.fullName}" (${user.username}) verified their email and is awaiting Super Admin approval.`,
-        targetUsername: user.username,
-        ip,
-      });
-
-      recordSecurityLog({
-        actorId: user.id,
-        actorUsername: user.username,
-        actorRole: user.role,
-        action: 'email_verified_pending_approval',
-        targetUserId: user.id,
-        targetUsername: user.username,
-        details: 'User verified registration email with 6-digit OTP. Account set to Pending Super Admin Approval.',
-        ip,
-      });
-
-      return res.json({
-        success: true,
-        approvalPending: true,
-        registrationId: user.registrationId || user.id,
-        message:
-          'Email verified successfully! Your registration request has been submitted to the Super Admin for review and approval. You can sign in once approved.',
-      });
+    // Auto-activate upon successful EmailJS OTP verification (no manual approval required)
+    if (user.approvalStatus !== 'Rejected') {
+      user.approvalStatus = 'Approved';
+      user.approvedBy = user.approvedBy || 'EmailJS OTP Verification';
+      user.approvedAt = user.approvedAt || user.emailVerifiedAt;
+      user.status = 'Active';
     }
-
-    user.status = 'Active';
     saveUsersToDisk(serverUsers);
     consumePreAuthToken(preAuthToken);
+
+    if (user.approvalStatus === 'Rejected') {
+      return res.status(403).json({
+        success: false,
+        error: user.rejectionReason
+          ? `Your account request was rejected: ${user.rejectionReason}`
+          : 'Your account request was rejected by a Super Admin.',
+      });
+    }
 
     recordSecurityLog({
       actorId: user.id,
       actorUsername: user.username,
       actorRole: user.role,
-      action: 'email_verified',
+      action: 'email_verified_activated',
       targetUserId: user.id,
       targetUsername: user.username,
-      details: 'Approved user verified registration email with 6-digit OTP.',
+      details: 'User verified registration email with 6-digit EmailJS OTP and was automatically activated.',
       ip,
     });
 
@@ -2037,8 +2185,10 @@ app.post('/api/auth/resend-email-otp', async (req, res) => {
     if (!mail.sent) {
       return res.status(503).json({
         success: false,
+        emailConfigured: mail.emailConfigured,
+        emailService: mail.provider,
         smtpConfigured: mail.smtpConfigured,
-        error: mail.error || 'Could not send verification email.',
+        error: mail.error || 'Could not send verification email via EmailJS.',
       });
     }
 
@@ -2046,11 +2196,147 @@ app.post('/api/auth/resend-email-otp', async (req, res) => {
       success: true,
       expiresInSeconds: otp.expiresInSeconds,
       maskedEmail: maskEmail(user.email),
+      emailConfigured: true,
+      emailService: mail.provider,
       message: `A new 6-digit verification code has been sent to ${maskEmail(user.email)}.`,
     });
   } catch (err: any) {
     console.error('Resend OTP error:', err);
     return res.status(500).json({ success: false, error: 'Failed to resend code.' });
+  }
+});
+
+// -------------------------------------------------------------
+// API: LOGIN EMAIL OTP VERIFICATION & RESEND (EmailJS)
+// -------------------------------------------------------------
+app.post('/api/auth/verify-login-otp', (req, res) => {
+  try {
+    const { preAuthToken, code } = req.body || {};
+    const ip = getClientIp(req);
+
+    const record = getPreAuthRecord(preAuthToken, 'login_verify');
+    if (!record) {
+      return res.status(401).json({
+        success: false,
+        error: 'Login verification session expired. Please sign in again.',
+      });
+    }
+
+    const user = serverUsers.find((u) => u.id === record.userId);
+    if (!user) {
+      return res.status(404).json({ success: false, error: 'Account not found.' });
+    }
+
+    if (user.status === 'Suspended' || user.status === 'Inactive' || user.approvalStatus === 'Rejected') {
+      consumePreAuthToken(preAuthToken);
+      return res.status(403).json({
+        success: false,
+        error: 'This account is no longer active. Please contact the Primary Super Admin.',
+      });
+    }
+
+    const result = verifyHashedOtp({
+      email: user.email,
+      purpose: 'login_verify',
+      code: String(code || ''),
+    });
+
+    if (!result.valid) {
+      if (result.maxAttemptsReached) {
+        createSecurityAlert({
+          severity: 'warning',
+          type: 'repeated_otp_failure',
+          title: 'Repeated Invalid Login OTP Attempts',
+          message: `Account "${user.username}" exceeded maximum login OTP verification attempts.`,
+          targetUsername: user.username,
+          ip,
+        });
+      }
+      return res.status(400).json({
+        success: false,
+        expired: !!result.expired,
+        maxAttemptsReached: !!result.maxAttemptsReached,
+        error: result.error || 'Invalid or expired login verification code.',
+      });
+    }
+
+    consumePreAuthToken(preAuthToken);
+
+    recordSecurityLog({
+      actorId: user.id,
+      actorUsername: user.username,
+      actorRole: user.role,
+      action: 'login_otp_verified',
+      targetUserId: user.id,
+      targetUsername: user.username,
+      details: 'User verified login with 6-digit EmailJS OTP.',
+      ip,
+    });
+
+    return issueFullSession(req, res, user, isSuperAdminRole(user.role) ? 'admin' : 'standard');
+  } catch (err: any) {
+    console.error('Verify login OTP error:', err);
+    return res.status(500).json({ success: false, error: 'Login verification failed.' });
+  }
+});
+
+app.post('/api/auth/resend-login-otp', async (req, res) => {
+  try {
+    const { preAuthToken } = req.body || {};
+    const ip = getClientIp(req);
+
+    const record = getPreAuthRecord(preAuthToken, 'login_verify');
+    if (!record) {
+      return res.status(401).json({
+        success: false,
+        error: 'Login verification session expired. Please sign in again.',
+      });
+    }
+
+    const user = serverUsers.find((u) => u.id === record.userId);
+    if (!user) {
+      return res.status(404).json({ success: false, error: 'Account not found.' });
+    }
+
+    const sendLimit = checkOtpSendRateLimit(`${user.email.toLowerCase()}:login_verify`);
+    if (!sendLimit.allowed) {
+      return res.status(429).json({
+        success: false,
+        retryAfterSeconds: sendLimit.retryAfterSeconds,
+        error: sendLimit.error,
+      });
+    }
+
+    const otp = createHashedOtp({ email: user.email, purpose: 'login_verify', userId: user.id, ip });
+    const mail = await sendOtpEmail({
+      to: user.email,
+      recipientName: user.fullName,
+      code: otp.code,
+      purpose: 'login_verify',
+      factoryName: APP_NAME,
+    });
+
+    if (!mail.sent) {
+      return res.status(503).json({
+        success: false,
+        emailConfigured: mail.emailConfigured,
+        emailService: mail.provider,
+        smtpConfigured: mail.smtpConfigured,
+        error: mail.error || 'Could not resend login verification code via EmailJS.',
+      });
+    }
+
+    return res.json({
+      success: true,
+      expiresInSeconds: otp.expiresInSeconds,
+      maskedEmail: maskEmail(user.email),
+      emailConfigured: true,
+      emailService: mail.provider,
+      message: `A new 6-digit login verification code has been sent to ${maskEmail(user.email)}.`,
+    });
+  } catch (err: any) {
+    console.error('Resend login OTP error:', err);
+    return res.status(500).json({ success: false, error: 'Failed to resend login code.' });
   }
 });
 
@@ -2083,11 +2369,14 @@ app.post('/api/auth/forgot-password', async (req, res) => {
       return res.status(400).json({ success: false, error: 'Please enter a valid email address.' });
     }
 
-    if (!isSmtpConfigured()) {
+    if (!isEmailServiceConfigured()) {
       return res.status(503).json({
         success: false,
+        emailConfigured: false,
+        emailService: 'none',
         smtpConfigured: false,
-        error: 'Email delivery (SMTP) is not configured yet. Please ask an administrator to reset your password or configure SMTP.',
+        error:
+          'EmailJS is not configured yet. Please set EMAILJS_SERVICE_ID, EMAILJS_TEMPLATE_ID, and EMAILJS_PUBLIC_KEY in environment variables.',
       });
     }
 
@@ -2682,11 +2971,14 @@ app.post('/api/users/:id/send-verification', requireAdmin, async (req, res) => {
       });
     }
 
-    if (!isSmtpConfigured()) {
+    if (!isEmailServiceConfigured()) {
       return res.status(503).json({
         success: false,
+        emailConfigured: false,
+        emailService: 'none',
         smtpConfigured: false,
-        error: 'Email delivery (SMTP) is not configured yet. Configure SMTP_HOST, SMTP_USER, and SMTP_PASS on the server to send verification emails.',
+        error:
+          'EmailJS is not configured yet. Configure EMAILJS_SERVICE_ID, EMAILJS_TEMPLATE_ID, and EMAILJS_PUBLIC_KEY on the server to send verification emails.',
       });
     }
 
@@ -2926,6 +3218,8 @@ app.get('/api/admin/security/overview', requireAdmin, (req, res) => {
       inactiveCount,
       lockedCount,
       unackAlertsCount,
+      emailConfigured: isEmailServiceConfigured(),
+      emailService: getActiveEmailProvider(),
       smtpConfigured: isSmtpConfigured(),
       config: getSecurityConfig(),
     },
@@ -3409,6 +3703,8 @@ app.get('/api/super-admin/overview', requireSuperAdmin, (_req, res) => {
       pendingSyncCount: qStats.pendingSyncCount,
       failedSyncCount: qStats.failedSyncCount,
       syncedCount: qStats.syncedCount,
+      emailConfigured: isEmailServiceConfigured(),
+      emailService: getActiveEmailProvider(),
       smtpConfigured: isSmtpConfigured(),
     },
   });

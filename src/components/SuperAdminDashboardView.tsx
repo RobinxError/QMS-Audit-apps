@@ -934,7 +934,7 @@ export const SuperAdminDashboardView: React.FC<SuperAdminDashboardViewProps> = (
                   <span className="font-bold text-emerald-700">Hidden from all dashboards & exports</span>
                 </div>
                 <div className="py-2.5 flex items-center justify-between">
-                  <span className="text-slate-600">Email OTP Service (SMTP)</span>
+                  <span className="text-slate-600">Email OTP Service (EmailJS)</span>
                   <span className={`font-bold ${overview.smtpConfigured ? 'text-emerald-700' : 'text-amber-700'}`}>
                     {overview.smtpConfigured ? 'Configured' : 'Not Configured'}
                   </span>

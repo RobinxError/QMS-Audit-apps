@@ -197,7 +197,13 @@ export interface SessionRecord {
 export interface PreAuthRecord {
   tokenHash: string;
   userId: string;
-  purpose: 'email_verify' | 'admin_2fa' | 'admin_2fa_setup' | 'password_reset' | 'bootstrap_verify';
+  purpose:
+    | 'email_verify'
+    | 'login_verify'
+    | 'admin_2fa'
+    | 'admin_2fa_setup'
+    | 'password_reset'
+    | 'bootstrap_verify';
   expiresAt: number;
   ip: string;
   createdAt: number;
@@ -239,9 +245,10 @@ let securityConfig: SecurityPolicyConfig = safeReadJson<SecurityPolicyConfig>(SE
   requireAdminApproval: false,
   enforceAdmin2FA: false,
 });
-// Ensure Login 2FA stays disabled per system authentication policy
+// Ensure Email OTP stays enabled and manual approval / legacy 2FA stay disabled by default
 securityConfig.enforceAdmin2FA = false;
 securityConfig.requireEmailVerification = true;
+securityConfig.requireAdminApproval = false;
 
 // Active sessions and short-lived pre-auth tokens (keyed by SHA-256 hash)
 const activeSessions = new Map<string, SessionRecord>();
@@ -824,17 +831,56 @@ export function decryptTotpSecret(payload: string): string | null {
 }
 
 // -------------------------------------------------------------
-// SMTP EMAIL DELIVERY SERVICE (Server-side only via env vars)
+// EMAILJS (PRIMARY) + OPTIONAL SMTP FALLBACK (Server-side only)
 // -------------------------------------------------------------
-export function isSmtpConfigured(): boolean {
-  return Boolean(
-    process.env.SMTP_HOST &&
-      process.env.SMTP_HOST.trim() &&
-      process.env.SMTP_USER &&
-      process.env.SMTP_USER.trim() &&
-      process.env.SMTP_PASS &&
-      process.env.SMTP_PASS.trim()
+const EMAILJS_SEND_ENDPOINT = 'https://api.emailjs.com/api/v1.0/email/send';
+const OFFICIAL_APP_NAME = 'Total QMS Audit Management';
+
+function isNonPlaceholderValue(value: string | undefined): boolean {
+  if (!value) return false;
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  // Reject obvious placeholder strings copied from docs/templates
+  if (
+    /^\[.*\]$/.test(trimmed) ||
+    /^YOUR_/i.test(trimmed) ||
+    /^MY_/i.test(trimmed) ||
+    /এখানে বসান/.test(trimmed)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function isEmailJsConfigured(): boolean {
+  return (
+    isNonPlaceholderValue(process.env.EMAILJS_SERVICE_ID) &&
+    isNonPlaceholderValue(process.env.EMAILJS_TEMPLATE_ID) &&
+    isNonPlaceholderValue(process.env.EMAILJS_PUBLIC_KEY)
   );
+}
+
+function isSmtpOnlyConfigured(): boolean {
+  return Boolean(
+    isNonPlaceholderValue(process.env.SMTP_HOST) &&
+      isNonPlaceholderValue(process.env.SMTP_USER) &&
+      isNonPlaceholderValue(process.env.SMTP_PASS)
+  );
+}
+
+export function getActiveEmailProvider(): 'emailjs' | 'smtp' | 'none' {
+  if (isEmailJsConfigured()) return 'emailjs';
+  if (isSmtpOnlyConfigured()) return 'smtp';
+  return 'none';
+}
+
+export function isEmailServiceConfigured(): boolean {
+  return getActiveEmailProvider() !== 'none';
+}
+
+// Backward-compatible alias used across existing routes
+export function isSmtpConfigured(): boolean {
+  return isEmailServiceConfigured();
 }
 
 function createTransporter() {
@@ -864,12 +910,9 @@ function escapeHtml(text: string): string {
     .replace(/'/g, '&#39;');
 }
 
-const OFFICIAL_APP_NAME = 'Total QMS Audit Management';
-
 function buildSenderAddress(): string {
   const customFrom = process.env.SMTP_FROM?.trim();
   if (customFrom) {
-    // If SMTP_FROM is a bare email address, wrap it with the official app display name
     if (!customFrom.includes('<')) {
       return `"${OFFICIAL_APP_NAME}" <${customFrom}>`;
     }
@@ -878,23 +921,86 @@ function buildSenderAddress(): string {
   return `"${OFFICIAL_APP_NAME}" <${process.env.SMTP_USER?.trim() || 'noreply@totalqms.local'}>`;
 }
 
+async function sendEmailViaEmailJs(
+  templateParams: Record<string, string>
+): Promise<{ sent: boolean; error?: string }> {
+  const serviceId = process.env.EMAILJS_SERVICE_ID?.trim() || '';
+  const templateId = process.env.EMAILJS_TEMPLATE_ID?.trim() || '';
+  const publicKey = process.env.EMAILJS_PUBLIC_KEY?.trim() || '';
+  const privateKey = process.env.EMAILJS_PRIVATE_KEY?.trim() || '';
+
+  const payload: Record<string, unknown> = {
+    service_id: serviceId,
+    template_id: templateId,
+    user_id: publicKey,
+    template_params: templateParams,
+  };
+
+  if (isNonPlaceholderValue(privateKey)) {
+    payload.accessToken = privateKey;
+  }
+
+  try {
+    const response = await fetch(EMAILJS_SEND_ENDPOINT, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(10_000),
+    });
+
+    if (!response.ok) {
+      const errText = (await response.text().catch(() => '')).slice(0, 200);
+      console.error(`EmailJS delivery failed with HTTP ${response.status}: ${errText}`);
+      if (response.status === 403) {
+        return {
+          sent: false,
+          error:
+            'EmailJS rejected the server request (HTTP 403). Enable "Allow EmailJS API for non-browser applications" in EmailJS Dashboard → Account → Security, or configure EMAILJS_PRIVATE_KEY.',
+        };
+      }
+      return {
+        sent: false,
+        error:
+          'Failed to send verification email via EmailJS. Please verify EMAILJS_SERVICE_ID, EMAILJS_TEMPLATE_ID, and EMAILJS_PUBLIC_KEY.',
+      };
+    }
+
+    return { sent: true };
+  } catch (err: any) {
+    console.error('EmailJS request error:', err?.message || 'network_error');
+    return {
+      sent: false,
+      error: 'Could not reach EmailJS email service. Please try again in a moment.',
+    };
+  }
+}
+
 export async function sendOtpEmail(params: {
   to: string;
   recipientName: string;
   code: string;
   purpose: OtpPurpose;
   factoryName?: string;
-}): Promise<{ sent: boolean; smtpConfigured: boolean; error?: string }> {
-  if (!isSmtpConfigured()) {
+}): Promise<{
+  sent: boolean;
+  smtpConfigured: boolean;
+  emailConfigured: boolean;
+  provider: 'emailjs' | 'smtp' | 'none';
+  error?: string;
+}> {
+  const provider = getActiveEmailProvider();
+  if (provider === 'none') {
     return {
       sent: false,
       smtpConfigured: false,
+      emailConfigured: false,
+      provider: 'none',
       error:
-        'Email delivery (SMTP) is not configured on the server yet. Please configure SMTP_HOST, SMTP_USER, and SMTP_PASS environment variables.',
+        'EmailJS is not configured yet on the server. Please set EMAILJS_SERVICE_ID, EMAILJS_TEMPLATE_ID, and EMAILJS_PUBLIC_KEY in environment variables.',
     };
   }
-
-  const from = buildSenderAddress();
 
   const subjectMap: Record<OtpPurpose, string> = {
     email_verify: `${OFFICIAL_APP_NAME} — Email Verification Code`,
@@ -910,9 +1016,41 @@ export async function sendOtpEmail(params: {
     login_verify: 'Confirm Your Sign-In',
   };
 
-  const safeName = escapeHtml(params.recipientName || 'User');
+  const recipientName = params.recipientName || 'User';
+  const subject = subjectMap[params.purpose];
+  const title = titleMap[params.purpose];
+  const text = `${OFFICIAL_APP_NAME} - ${title}\n\nHello ${recipientName},\nYour 6-digit verification code for ${OFFICIAL_APP_NAME} is: ${params.code}\n\nThis code expires in 5 minutes. Never share this code with anyone.`;
+
+  if (provider === 'emailjs') {
+    const result = await sendEmailViaEmailJs({
+      to_email: params.to,
+      email: params.to,
+      to_name: recipientName,
+      user_name: recipientName,
+      otp_code: params.code,
+      passcode: params.code,
+      code: params.code,
+      otp: params.code,
+      purpose: title,
+      app_name: OFFICIAL_APP_NAME,
+      expiry_minutes: '5',
+      subject,
+      message: text,
+    });
+    return {
+      sent: result.sent,
+      smtpConfigured: true,
+      emailConfigured: true,
+      provider: 'emailjs',
+      error: result.error,
+    };
+  }
+
+  // Optional legacy SMTP fallback if EmailJS env vars are unset
+  const from = buildSenderAddress();
+  const safeName = escapeHtml(recipientName);
   const safeApp = escapeHtml(OFFICIAL_APP_NAME);
-  const safeTitle = escapeHtml(titleMap[params.purpose]);
+  const safeTitle = escapeHtml(title);
   const safeCode = escapeHtml(params.code);
 
   const html = `
@@ -938,23 +1076,23 @@ export async function sendOtpEmail(params: {
     </div>
   </div>`;
 
-  const text = `${OFFICIAL_APP_NAME} - ${titleMap[params.purpose]}\n\nHello ${params.recipientName || 'User'},\nYour 6-digit verification code for ${OFFICIAL_APP_NAME} is: ${params.code}\n\nThis code expires in 5 minutes. Never share this code with anyone.`;
-
   try {
     const transporter = createTransporter();
     await transporter.sendMail({
       from,
       to: params.to,
-      subject: subjectMap[params.purpose],
+      subject,
       text,
       html,
     });
-    return { sent: true, smtpConfigured: true };
+    return { sent: true, smtpConfigured: true, emailConfigured: true, provider: 'smtp' };
   } catch (err: any) {
     console.error('SMTP email delivery failed:', err?.message || err);
     return {
       sent: false,
       smtpConfigured: true,
+      emailConfigured: true,
+      provider: 'smtp',
       error: 'Failed to send verification email via SMTP. Please check mail server configuration.',
     };
   }
@@ -965,10 +1103,34 @@ export async function sendSecurityAlertEmail(params: {
   alert: SecurityAlert;
   factoryName?: string;
 }): Promise<void> {
-  if (!isSmtpConfigured() || params.toEmails.length === 0) return;
+  const provider = getActiveEmailProvider();
+  if (provider === 'none' || params.toEmails.length === 0) return;
+
+  const subject = `[${OFFICIAL_APP_NAME} Security Alert - ${params.alert.severity.toUpperCase()}] ${params.alert.title}`;
+  const message = `${OFFICIAL_APP_NAME}\n\n${params.alert.title}\n${params.alert.message}\nIP: ${params.alert.ip || 'Unknown'}\nTime: ${params.alert.timestamp}`;
+
+  if (provider === 'emailjs') {
+    for (const recipient of params.toEmails) {
+      await sendEmailViaEmailJs({
+        to_email: recipient,
+        email: recipient,
+        to_name: 'Primary Super Admin',
+        user_name: 'Primary Super Admin',
+        otp_code: '',
+        passcode: '',
+        code: '',
+        otp: '',
+        purpose: `Security Alert (${params.alert.severity.toUpperCase()})`,
+        app_name: OFFICIAL_APP_NAME,
+        expiry_minutes: '0',
+        subject,
+        message,
+      });
+    }
+    return;
+  }
 
   const from = buildSenderAddress();
-
   const safeTitle = escapeHtml(params.alert.title);
   const safeMsg = escapeHtml(params.alert.message);
   const safeApp = escapeHtml(OFFICIAL_APP_NAME);
@@ -979,8 +1141,8 @@ export async function sendSecurityAlertEmail(params: {
     await transporter.sendMail({
       from,
       to: params.toEmails.join(','),
-      subject: `[${OFFICIAL_APP_NAME} Security Alert - ${params.alert.severity.toUpperCase()}] ${params.alert.title}`,
-      text: `${OFFICIAL_APP_NAME}\n\n${params.alert.title}\n${params.alert.message}\nIP: ${params.alert.ip || 'Unknown'}\nTime: ${params.alert.timestamp}`,
+      subject,
+      text: message,
       html: `<div style="font-family: Arial, sans-serif; max-width: 520px; margin: 0 auto; padding: 20px; border: 1px solid #fecaca; background: #fff5f5; border-radius: 10px;">
         <h3 style="margin: 0 0 8px; color: #991b1b;">${safeTitle}</h3>
         <p style="margin: 0 0 12px; font-size: 14px; color: #1e293b;">${safeMsg}</p>

@@ -22,8 +22,9 @@ import {
   ShieldCheck,
   Sparkles
 } from 'lucide-react';
-import { AuditRecord, AuditSection, ChecklistItem } from '../types/audit';
+import { AuditRecord, AuditSection, ChecklistItem, FactorySettings } from '../types/audit';
 import { ScoreSummary } from '../services/scoringEngine';
+import { APP_NAME } from '../data/defaultSettings';
 
 interface DashboardViewProps {
   audit: AuditRecord;
@@ -34,6 +35,7 @@ interface DashboardViewProps {
   onNavigateToAudit: (sectionId?: string) => void;
   onNavigateToCAPA: (findingId?: string) => void;
   onNavigateToExcelReport?: () => void;
+  factorySettings?: FactorySettings;
 }
 
 export const DashboardView: React.FC<DashboardViewProps> = ({
@@ -45,6 +47,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onNavigateToAudit,
   onNavigateToCAPA,
   onNavigateToExcelReport,
+  factorySettings,
 }) => {
   const [selectedStatusFilter, setSelectedStatusFilter] = useState<'All' | 'GREEN' | 'YELLOW' | 'RED' | 'NOT_ASSESSED'>('All');
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -92,14 +95,19 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           <div>
             <div className="flex items-center space-x-2 text-xs font-bold text-blue-600 uppercase tracking-wider">
               <ShieldCheck className="w-4 h-4 text-blue-600" />
-              <span>Executive Quality Management Console</span>
+              <span>{APP_NAME}</span>
             </div>
             <h2 className="text-xl sm:text-2xl font-extrabold text-slate-900 tracking-tight mt-1">
-              Buyer Compliance & ISO 9001:2015 Audit Summary
+              {factorySettings?.factoryName || audit.factoryName || 'Audit Management Dashboard'}
             </h2>
+            {factorySettings?.companyName && (
+              <div className="text-xs font-semibold text-slate-600 mt-0.5">
+                {factorySettings.companyName}
+              </div>
+            )}
             <p className="text-xs sm:text-sm text-slate-500 mt-1 max-w-3xl leading-relaxed">
-              Real-time scoring and process compliance evaluation across 19 sweater manufacturing modules for{' '}
-              <strong className="text-slate-800">{audit.factoryName}</strong> (Buyer: {audit.buyerName}).
+              Real-time scoring and process compliance evaluation across {sections.length} quality modules for{' '}
+              <strong className="text-slate-800">{factorySettings?.factoryName || audit.factoryName || 'your factory'}</strong> (Buyer: {audit.buyerName}).
             </p>
 
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 mt-3 text-xs text-slate-600">

@@ -1,154 +1,702 @@
-import { FactorySettings, UserAccount, SharedAccessLink, AuthSession, AccessRole } from '../types/audit';
-import { DEFAULT_FACTORY_SETTINGS, INITIAL_DEMO_USERS } from '../data/defaultSettings';
+import {
+  AuditRecord,
+  FactorySettings,
+  UserAccount,
+  SharedAccessLink,
+  AuthSession,
+  AccessRole,
+  ApprovalStatus,
+  LoginHistoryEntry,
+  SecurityAlert,
+  SecurityActivityLog,
+  SecuritySystemStatus,
+} from '../types/audit';
+import { DEFAULT_FACTORY_SETTINGS } from '../data/defaultSettings';
 
 const STORAGE_KEYS = {
-  AUTH_TOKEN: 'sweater_audit_auth_token_v2',
-  AUTH_USER: 'sweater_audit_auth_user_v2',
-  SETTINGS: 'sweater_audit_factory_settings_v2',
+  LEGACY_AUTH_TOKEN: 'sweater_audit_auth_token_v2',
+  LEGACY_AUTH_USER: 'sweater_audit_auth_user_v2',
+  LEGACY_SETTINGS: 'sweater_audit_factory_settings_v2',
+  LEGACY_AUDITS: 'sweater_audit_records_v2',
+  PROFILE_PREFIX: 'total_qms_profile_',
 };
 
-// -------------------------------------------------------------
-// FACTORY SETTINGS CLIENT SERVICE
-// -------------------------------------------------------------
-export function loadLocalFactorySettings(): FactorySettings {
+// Clear any legacy localStorage auth tokens immediately so sessions rely strictly on HttpOnly cookies
+export function clearLegacyAuthStorage() {
   try {
-    const raw = localStorage.getItem(STORAGE_KEYS.SETTINGS);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (parsed && parsed.factoryName) return parsed;
-    }
-  } catch (e) {
-    console.warn('Failed loading local settings, fallback to defaults:', e);
+    localStorage.removeItem(STORAGE_KEYS.LEGACY_AUTH_TOKEN);
+    localStorage.removeItem(STORAGE_KEYS.LEGACY_AUTH_USER);
+    sessionStorage.removeItem(STORAGE_KEYS.LEGACY_AUTH_TOKEN);
+    sessionStorage.removeItem(STORAGE_KEYS.LEGACY_AUTH_USER);
+  } catch {
+    // Ignore storage errors
   }
-  return DEFAULT_FACTORY_SETTINGS;
 }
 
-export function saveLocalFactorySettings(settings: FactorySettings) {
+clearLegacyAuthStorage();
+
+// Keep a short helper for JSON API calls with HttpOnly cookies
+async function apiFetch<T = any>(
+  url: string,
+  options: RequestInit = {}
+): Promise<{ ok: boolean; status: number; data: T }> {
+  const res = await fetch(url, {
+    ...options,
+    credentials: 'include',
+    headers: {
+      ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+      ...(options.headers || {}),
+    },
+  });
+  let data: any = {};
   try {
-    localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(settings));
-  } catch (e) {
-    console.error('Failed saving local settings:', e);
+    data = await res.json();
+  } catch {
+    data = {};
+  }
+  return { ok: res.ok, status: res.status, data };
+}
+
+// -------------------------------------------------------------
+// USER-SCOPED FACTORY PROFILE & AUDIT CLIENT SERVICES
+// -------------------------------------------------------------
+function getUserProfileCacheKey(userId: string) {
+  return `${STORAGE_KEYS.PROFILE_PREFIX}${userId}`;
+}
+
+export function clearUserScopedProfileCache(userId?: string) {
+  try {
+    localStorage.removeItem(STORAGE_KEYS.LEGACY_SETTINGS);
+    localStorage.removeItem(STORAGE_KEYS.LEGACY_AUDITS);
+    if (userId) {
+      localStorage.removeItem(getUserProfileCacheKey(userId));
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function loadLocalFactorySettings(userId?: string): FactorySettings {
+  if (!userId) return { ...DEFAULT_FACTORY_SETTINGS };
+  try {
+    const raw = localStorage.getItem(getUserProfileCacheKey(userId));
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.ownerUserId === userId && parsed.factoryName) {
+        return { ...DEFAULT_FACTORY_SETTINGS, ...parsed };
+      }
+    }
+  } catch {
+    // Fallback to clean empty settings
+  }
+  return { ...DEFAULT_FACTORY_SETTINGS };
+}
+
+export function saveLocalFactorySettings(settings: FactorySettings, userId?: string) {
+  const ownerId = userId || settings.ownerUserId;
+  if (!ownerId) return;
+  try {
+    localStorage.setItem(
+      getUserProfileCacheKey(ownerId),
+      JSON.stringify({ ...settings, ownerUserId: ownerId })
+    );
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export async function fetchUserFactoryProfile(): Promise<{
+  exists: boolean;
+  profile: FactorySettings | null;
+  error?: string;
+}> {
+  try {
+    const { ok, data } = await apiFetch('/api/factory-profile');
+    if (ok && data.success) {
+      if (data.exists && data.profile) {
+        saveLocalFactorySettings(data.profile, data.profile.ownerUserId);
+        return { exists: true, profile: { ...DEFAULT_FACTORY_SETTINGS, ...data.profile } };
+      }
+      return { exists: false, profile: null };
+    }
+    return { exists: false, profile: null, error: data.error };
+  } catch (err: any) {
+    return { exists: false, profile: null, error: err.message || 'Network error loading factory profile.' };
+  }
+}
+
+export async function saveUserFactoryProfile(
+  profile: FactorySettings
+): Promise<{ success: boolean; error?: string; profile?: FactorySettings }> {
+  try {
+    const { ok, data } = await apiFetch('/api/factory-profile', {
+      method: 'POST',
+      body: JSON.stringify(profile),
+    });
+    if (ok && data.success && data.profile) {
+      saveLocalFactorySettings(data.profile, data.profile.ownerUserId);
+      return { success: true, profile: { ...DEFAULT_FACTORY_SETTINGS, ...data.profile } };
+    }
+    return { success: false, error: data.error || 'Failed to save factory profile.' };
+  } catch (err: any) {
+    return { success: false, error: err.message || 'Network error saving factory profile.' };
   }
 }
 
 export async function fetchServerFactorySettings(): Promise<FactorySettings> {
   try {
-    const res = await fetch('/api/settings');
-    if (res.ok) {
-      const data = await res.json();
-      if (data.success && data.settings) {
-        saveLocalFactorySettings(data.settings);
-        return data.settings;
+    const { ok, data } = await apiFetch('/api/settings');
+    if (ok && data.success && data.settings) {
+      if (data.hasProfile && data.settings.ownerUserId) {
+        saveLocalFactorySettings(data.settings, data.settings.ownerUserId);
       }
+      return { ...DEFAULT_FACTORY_SETTINGS, ...data.settings };
     }
-  } catch (err) {
-    console.warn('Server settings fetch failed, using local copy:', err);
+  } catch {
+    // Fallback to clean empty settings
   }
-  return loadLocalFactorySettings();
+  return { ...DEFAULT_FACTORY_SETTINGS };
 }
 
-export async function updateServerFactorySettings(settings: FactorySettings): Promise<{ success: boolean; error?: string; settings?: FactorySettings }> {
+export async function updateServerFactorySettings(
+  settings: FactorySettings
+): Promise<{ success: boolean; error?: string; settings?: FactorySettings }> {
+  const res = await saveUserFactoryProfile(settings);
+  if (res.success && res.profile) {
+    return { success: true, settings: res.profile };
+  }
+  return { success: false, error: res.error || 'Failed to save factory settings.' };
+}
+
+export async function fetchUserAudits(): Promise<AuditRecord[]> {
   try {
-    saveLocalFactorySettings(settings); // Optimistic local save
-    const res = await fetch('/api/settings', {
+    const { ok, data } = await apiFetch('/api/audits');
+    if (ok && data.success && Array.isArray(data.audits)) {
+      return data.audits;
+    }
+  } catch {
+    // Ignore network error
+  }
+  return [];
+}
+
+export async function saveUserAudit(
+  audit: AuditRecord
+): Promise<{ success: boolean; audit?: AuditRecord; error?: string }> {
+  try {
+    const { ok, data } = await apiFetch('/api/audits', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(settings),
+      body: JSON.stringify(audit),
     });
-    const data = await res.json();
-    if (data.success && data.settings) {
-      saveLocalFactorySettings(data.settings);
-      return { success: true, settings: data.settings };
+    if (ok && data.success && data.audit) {
+      return { success: true, audit: data.audit };
     }
-    return { success: false, error: data.error || 'Failed to save factory settings.' };
+    return { success: false, error: data.error || 'Failed to save audit record.' };
   } catch (err: any) {
-    return { success: false, error: err.message || 'Network error saving settings.' };
+    return { success: false, error: err.message || 'Network error saving audit record.' };
+  }
+}
+
+export async function deleteUserAudit(
+  auditId: string
+): Promise<{ success: boolean; error?: string }> {
+  try {
+    const { ok, data } = await apiFetch(`/api/audits/${encodeURIComponent(auditId)}`, {
+      method: 'DELETE',
+    });
+    return { success: ok && !!data.success, error: data.error };
+  } catch (err: any) {
+    return { success: false, error: err.message || 'Failed to delete audit record.' };
   }
 }
 
 // -------------------------------------------------------------
-// AUTHENTICATION & SESSION MANAGEMENT
+// AUTHENTICATION, OTP, 2FA & SESSION MANAGEMENT
 // -------------------------------------------------------------
-export function getSavedAuthSession(): AuthSession | null {
+export interface LoginFlowResponse {
+  success: boolean;
+  session?: AuthSession;
+  requiresEmailVerification?: boolean;
+  requires2FA?: boolean;
+  needs2FASetup?: boolean;
+  twoFactorMethod?: 'none' | 'totp' | 'email';
+  approvalPending?: boolean;
+  preAuthToken?: string;
+  maskedEmail?: string;
+  otpSent?: boolean;
+  smtpConfigured?: boolean;
+  expiresInSeconds?: number;
+  message?: string;
+  error?: string;
+  remainingSeconds?: number;
+}
+
+export async function fetchAuthStatus(): Promise<SecuritySystemStatus> {
   try {
-    const token = localStorage.getItem(STORAGE_KEYS.AUTH_TOKEN);
-    const rawUser = localStorage.getItem(STORAGE_KEYS.AUTH_USER);
-    if (token && rawUser) {
-      const user = JSON.parse(rawUser);
+    const { ok, data } = await apiFetch('/api/auth/status');
+    if (ok && data.success) {
       return {
-        token,
-        user,
-        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+        smtpConfigured: !!data.smtpConfigured,
+        requireAdminApproval: !!data.requireAdminApproval,
+        requireEmailVerification: !!data.requireEmailVerification,
+        enforceAdmin2FA: !!data.enforceAdmin2FA,
+        hasAnyAdmin: data.hasAnyAdmin !== false,
+        bootstrapRequired: !!data.bootstrapRequired,
+        bootstrapCompleted: !!data.bootstrapCompleted,
+        bootstrapRequiresToken: !!data.bootstrapRequiresToken,
       };
     }
-  } catch (e) {}
+  } catch {
+    // Fallback
+  }
+  return {
+    smtpConfigured: false,
+    requireAdminApproval: true,
+    requireEmailVerification: true,
+    enforceAdmin2FA: false,
+    hasAnyAdmin: true,
+    bootstrapRequired: false,
+    bootstrapCompleted: true,
+    bootstrapRequiresToken: false,
+  };
+}
+
+export async function checkActiveSession(): Promise<AuthSession | null> {
+  try {
+    const { ok, data } = await apiFetch('/api/auth/me');
+    if (ok && data.success && data.user) {
+      return {
+        user: data.user,
+        expiresAt: data.expiresAt || new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString(),
+        isGuestShare: !!data.isGuestShare,
+      };
+    }
+  } catch {
+    // Not signed in or offline
+  }
   return null;
 }
 
-export function saveAuthSession(session: AuthSession) {
+export async function bootstrapInitNewSuperAdmin(payload: {
+  fullName: string;
+  username: string;
+  email: string;
+  password: string;
+  factoryName?: string;
+  department?: string;
+  bootstrapToken?: string;
+}): Promise<LoginFlowResponse> {
   try {
-    localStorage.setItem(STORAGE_KEYS.AUTH_TOKEN, session.token);
-    localStorage.setItem(STORAGE_KEYS.AUTH_USER, JSON.stringify(session.user));
-  } catch (e) {}
+    const { ok, data } = await apiFetch('/api/auth/bootstrap/init', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return {
+      success: ok && !!data.success,
+      requiresEmailVerification: !!data.requiresEmailVerification,
+      preAuthToken: data.preAuthToken,
+      maskedEmail: data.maskedEmail,
+      otpSent: !!data.otpSent,
+      smtpConfigured: data.smtpConfigured,
+      expiresInSeconds: data.expiresInSeconds,
+      message: data.message,
+      error: data.error,
+      remainingSeconds: data.remainingSeconds,
+    };
+  } catch (err: any) {
+    return { success: false, error: err.message || 'Network error.' };
+  }
 }
 
-export function clearAuthSession() {
+export async function bootstrapVerifyOtp(
+  preAuthToken: string,
+  code: string
+): Promise<LoginFlowResponse> {
   try {
-    localStorage.removeItem(STORAGE_KEYS.AUTH_TOKEN);
-    localStorage.removeItem(STORAGE_KEYS.AUTH_USER);
-  } catch (e) {}
+    const { ok, data } = await apiFetch('/api/auth/bootstrap/verify', {
+      method: 'POST',
+      body: JSON.stringify({ preAuthToken, code }),
+    });
+    if (ok && data.success && data.user) {
+      return {
+        success: true,
+        session: {
+          user: data.user,
+          expiresAt: data.expiresAt || new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString(),
+        },
+      };
+    }
+    return { success: false, error: data.error || 'Verification failed.' };
+  } catch (err: any) {
+    return { success: false, error: err.message || 'Verification failed.' };
+  }
+}
+
+export async function bootstrapResendOtp(
+  preAuthToken: string
+): Promise<{ success: boolean; message?: string; error?: string; expiresInSeconds?: number; retryAfterSeconds?: number }> {
+  try {
+    const { ok, data } = await apiFetch('/api/auth/bootstrap/resend', {
+      method: 'POST',
+      body: JSON.stringify({ preAuthToken }),
+    });
+    return {
+      success: ok && !!data.success,
+      message: data.message,
+      error: data.error,
+      expiresInSeconds: data.expiresInSeconds,
+      retryAfterSeconds: data.retryAfterSeconds,
+    };
+  } catch (err: any) {
+    return { success: false, error: err.message || 'Failed to resend code.' };
+  }
+}
+
+export async function bootstrapPromoteExistingUser(payload: {
+  usernameOrEmail: string;
+  password: string;
+  bootstrapToken?: string;
+}): Promise<LoginFlowResponse> {
+  try {
+    const { ok, data } = await apiFetch('/api/auth/bootstrap/promote-existing', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    if (ok && data.success && data.user) {
+      return {
+        success: true,
+        session: {
+          user: data.user,
+          expiresAt: data.expiresAt || new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString(),
+        },
+      };
+    }
+    return {
+      success: false,
+      error: data.error || 'Failed to promote account.',
+      remainingSeconds: data.remainingSeconds,
+    };
+  } catch (err: any) {
+    return { success: false, error: err.message || 'Network error.' };
+  }
+}
+
+export async function registerUserAccount(payload: {
+  fullName: string;
+  username: string;
+  email: string;
+  department: string;
+  designation?: string;
+  factoryName?: string;
+  requestedRole?: string;
+  password: string;
+}): Promise<LoginFlowResponse> {
+  try {
+    const { data } = await apiFetch('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return {
+      success: !!data.success,
+      requiresEmailVerification: !!data.requiresEmailVerification,
+      preAuthToken: data.preAuthToken,
+      maskedEmail: data.maskedEmail,
+      otpSent: !!data.otpSent,
+      smtpConfigured: data.smtpConfigured,
+      expiresInSeconds: data.expiresInSeconds,
+      approvalPending: !!data.approvalRequired,
+      message: data.message,
+      error: data.error,
+    };
+  } catch (err: any) {
+    return { success: false, error: err.message || 'Registration service unreachable.' };
+  }
 }
 
 export async function loginWithCredentials(
   usernameOrEmail: string,
   password: string
-): Promise<{ success: boolean; session?: AuthSession; error?: string; remainingSeconds?: number }> {
+): Promise<LoginFlowResponse> {
   try {
-    const res = await fetch('/api/auth/login', {
+    const { ok, data } = await apiFetch('/api/auth/login', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ usernameOrEmail, password }),
     });
-
-    const data = await res.json();
-    if (res.ok && data.success) {
-      const session: AuthSession = {
-        token: data.token,
-        user: data.user,
-        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+    if (ok && data.success && data.user) {
+      return {
+        success: true,
+        session: {
+          user: data.user,
+          expiresAt: data.expiresAt || new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+        },
       };
-      saveAuthSession(session);
-      return { success: true, session };
     }
-
     return {
       success: false,
-      error: data.error || 'Invalid credentials',
+      requiresEmailVerification: !!data.requiresEmailVerification,
+      requires2FA: !!data.requires2FA,
+      needs2FASetup: !!data.needs2FASetup,
+      twoFactorMethod: data.twoFactorMethod,
+      approvalPending: !!data.approvalPending,
+      preAuthToken: data.preAuthToken,
+      maskedEmail: data.maskedEmail,
+      otpSent: data.otpSent,
+      smtpConfigured: data.smtpConfigured,
+      message: data.message,
+      error: data.error,
       remainingSeconds: data.remainingSeconds,
     };
   } catch (err: any) {
-    // Graceful offline fallback for demo/prototype if server offline
-    const clean = usernameOrEmail.toLowerCase().trim();
-    const matched = INITIAL_DEMO_USERS.find(
-      (u) => u.username.toLowerCase() === clean || u.email.toLowerCase() === clean
-    );
-    if (matched && password.length >= 4) {
-      const session: AuthSession = {
-        token: 'ses_offline_' + Date.now(),
-        user: {
-          id: matched.id,
-          username: matched.username,
-          email: matched.email,
-          fullName: matched.fullName,
-          role: matched.role,
-          department: matched.department,
-        },
-        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
-      };
-      saveAuthSession(session);
-      return { success: true, session };
-    }
     return { success: false, error: err.message || 'Authentication service unreachable.' };
+  }
+}
+
+export async function adminLoginWithCredentials(
+  usernameOrEmail: string,
+  password: string
+): Promise<LoginFlowResponse> {
+  try {
+    const { ok, data } = await apiFetch('/api/auth/admin-login', {
+      method: 'POST',
+      body: JSON.stringify({ usernameOrEmail, password }),
+    });
+    if (ok && data.success && data.user) {
+      return {
+        success: true,
+        session: {
+          user: data.user,
+          expiresAt: data.expiresAt || new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString(),
+        },
+      };
+    }
+    return {
+      success: false,
+      requires2FA: !!data.requires2FA,
+      needs2FASetup: !!data.needs2FASetup,
+      twoFactorMethod: data.twoFactorMethod,
+      preAuthToken: data.preAuthToken,
+      maskedEmail: data.maskedEmail,
+      otpSent: data.otpSent,
+      smtpConfigured: data.smtpConfigured,
+      message: data.message,
+      error: data.error,
+      remainingSeconds: data.remainingSeconds,
+    };
+  } catch (err: any) {
+    return { success: false, error: err.message || 'Admin authentication service unreachable.' };
+  }
+}
+
+export async function verifyEmailOtpCode(
+  preAuthToken: string,
+  code: string
+): Promise<LoginFlowResponse> {
+  try {
+    const { ok, data } = await apiFetch('/api/auth/verify-email-otp', {
+      method: 'POST',
+      body: JSON.stringify({ preAuthToken, code }),
+    });
+    if (ok && data.success && data.user) {
+      return {
+        success: true,
+        session: {
+          user: data.user,
+          expiresAt: data.expiresAt || new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+        },
+      };
+    }
+    return {
+      success: !!data.success,
+      approvalPending: !!data.approvalPending,
+      requires2FA: !!data.requires2FA,
+      needs2FASetup: !!data.needs2FASetup,
+      twoFactorMethod: data.twoFactorMethod,
+      preAuthToken: data.preAuthToken,
+      maskedEmail: data.maskedEmail,
+      smtpConfigured: data.smtpConfigured,
+      message: data.message,
+      error: data.error,
+    };
+  } catch (err: any) {
+    return { success: false, error: err.message || 'Verification failed.' };
+  }
+}
+
+export async function resendEmailOtpCode(
+  preAuthToken: string
+): Promise<{ success: boolean; message?: string; error?: string; expiresInSeconds?: number; retryAfterSeconds?: number; smtpConfigured?: boolean }> {
+  try {
+    const { ok, data } = await apiFetch('/api/auth/resend-email-otp', {
+      method: 'POST',
+      body: JSON.stringify({ preAuthToken }),
+    });
+    return {
+      success: ok && !!data.success,
+      message: data.message,
+      error: data.error,
+      expiresInSeconds: data.expiresInSeconds,
+      retryAfterSeconds: data.retryAfterSeconds,
+      smtpConfigured: data.smtpConfigured,
+    };
+  } catch (err: any) {
+    return { success: false, error: err.message || 'Failed to resend code.' };
+  }
+}
+
+export async function initTwoFactorSetup(preAuthToken?: string): Promise<{
+  success: boolean;
+  preAuthToken?: string;
+  secret?: string;
+  otpAuthUri?: string;
+  smtpConfigured?: boolean;
+  error?: string;
+}> {
+  try {
+    const { ok, data } = await apiFetch('/api/auth/2fa/setup/init', {
+      method: 'POST',
+      body: JSON.stringify(preAuthToken ? { preAuthToken } : {}),
+    });
+    if (ok && data.success) return data;
+    return { success: false, error: data.error || 'Could not initialize 2FA setup.' };
+  } catch (err: any) {
+    return { success: false, error: err.message || 'Network error.' };
+  }
+}
+
+export async function confirmTwoFactorSetup(
+  preAuthToken: string,
+  code: string
+): Promise<LoginFlowResponse> {
+  try {
+    const { ok, data } = await apiFetch('/api/auth/2fa/setup/confirm', {
+      method: 'POST',
+      body: JSON.stringify({ preAuthToken, code }),
+    });
+    if (ok && data.success && data.user) {
+      return {
+        success: true,
+        session: {
+          user: data.user,
+          expiresAt: data.expiresAt || new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString(),
+        },
+        message: data.message,
+      };
+    }
+    return {
+      success: ok && !!data.success,
+      message: data.message,
+      error: data.error,
+    };
+  } catch (err: any) {
+    return { success: false, error: err.message || 'Verification failed.' };
+  }
+}
+
+export async function enableEmailTwoFactorSetup(
+  preAuthToken: string
+): Promise<LoginFlowResponse> {
+  try {
+    const { ok, data } = await apiFetch('/api/auth/2fa/setup/email', {
+      method: 'POST',
+      body: JSON.stringify({ preAuthToken }),
+    });
+    return {
+      success: ok && !!data.success,
+      requires2FA: !!data.requires2FA,
+      needs2FASetup: !!data.needs2FASetup,
+      twoFactorMethod: data.twoFactorMethod,
+      preAuthToken: data.preAuthToken,
+      maskedEmail: data.maskedEmail,
+      expiresInSeconds: data.expiresInSeconds,
+      smtpConfigured: data.smtpConfigured,
+      message: data.message,
+      error: data.error,
+    };
+  } catch (err: any) {
+    return { success: false, error: err.message || 'Failed to enable email 2FA.' };
+  }
+}
+
+export async function verifyTwoFactorCode(
+  preAuthToken: string,
+  code: string
+): Promise<LoginFlowResponse> {
+  try {
+    const { ok, data } = await apiFetch('/api/auth/2fa/verify', {
+      method: 'POST',
+      body: JSON.stringify({ preAuthToken, code }),
+    });
+    if (ok && data.success && data.user) {
+      return {
+        success: true,
+        session: {
+          user: data.user,
+          expiresAt: data.expiresAt || new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString(),
+        },
+      };
+    }
+    return { success: false, error: data.error || 'Invalid 2FA code.' };
+  } catch (err: any) {
+    return { success: false, error: err.message || '2FA verification failed.' };
+  }
+}
+
+export async function resendAdminTwoFactorEmail(
+  preAuthToken: string
+): Promise<{ success: boolean; message?: string; error?: string; retryAfterSeconds?: number }> {
+  try {
+    const { ok, data } = await apiFetch('/api/auth/2fa/resend-email', {
+      method: 'POST',
+      body: JSON.stringify({ preAuthToken }),
+    });
+    return {
+      success: ok && !!data.success,
+      message: data.message,
+      error: data.error,
+      retryAfterSeconds: data.retryAfterSeconds,
+    };
+  } catch (err: any) {
+    return { success: false, error: err.message || 'Failed to resend 2FA code.' };
+  }
+}
+
+export async function requestPasswordResetOtp(
+  email: string
+): Promise<{ success: boolean; message?: string; error?: string; maskedEmail?: string; smtpConfigured?: boolean }> {
+  try {
+    const { ok, data } = await apiFetch('/api/auth/forgot-password', {
+      method: 'POST',
+      body: JSON.stringify({ email }),
+    });
+    return {
+      success: ok && !!data.success,
+      message: data.message,
+      error: data.error,
+      maskedEmail: data.maskedEmail,
+      smtpConfigured: data.smtpConfigured,
+    };
+  } catch (err: any) {
+    return { success: false, error: err.message || 'Failed to request password reset.' };
+  }
+}
+
+export async function confirmPasswordResetWithOtp(payload: {
+  email: string;
+  code: string;
+  newPassword: string;
+}): Promise<{ success: boolean; message?: string; error?: string }> {
+  try {
+    const { ok, data } = await apiFetch('/api/auth/reset-password-otp', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return {
+      success: ok && !!data.success,
+      message: data.message,
+      error: data.error,
+    };
+  } catch (err: any) {
+    return { success: false, error: err.message || 'Failed to reset password.' };
   }
 }
 
@@ -164,22 +712,20 @@ export async function verifyShareLink(
   error?: string;
 }> {
   try {
-    const res = await fetch('/api/auth/verify-share', {
+    const { ok, data } = await apiFetch('/api/auth/verify-share', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token, password }),
     });
 
-    const data = await res.json();
-    if (res.ok && data.success) {
-      const session: AuthSession = {
-        token: data.token,
-        user: data.user,
-        expiresAt: new Date(Date.now() + 12 * 60 * 60 * 1000).toISOString(),
-        isGuestShare: true,
+    if (ok && data.success && data.user) {
+      return {
+        success: true,
+        session: {
+          user: data.user,
+          expiresAt: data.expiresAt || new Date(Date.now() + 12 * 60 * 60 * 1000).toISOString(),
+          isGuestShare: true,
+        },
       };
-      saveAuthSession(session);
-      return { success: true, session };
     }
 
     return {
@@ -194,30 +740,26 @@ export async function verifyShareLink(
   }
 }
 
-export async function logoutUser(token?: string) {
+export async function logoutUser() {
   try {
-    if (token) {
-      await fetch('/api/auth/logout', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
-      });
-    }
-  } catch (err) {}
-  clearAuthSession();
+    await apiFetch('/api/auth/logout', { method: 'POST' });
+  } catch {
+    // Ignore network error on logout
+  }
+  clearLegacyAuthStorage();
 }
 
 // -------------------------------------------------------------
-// USER MANAGEMENT API CALLS (ADMIN)
+// USER MANAGEMENT & VERIFICATION API CALLS (ADMIN ONLY)
 // -------------------------------------------------------------
 export async function fetchUsers(): Promise<UserAccount[]> {
   try {
-    const res = await fetch('/api/users');
-    if (res.ok) {
-      const data = await res.json();
-      if (data.success) return data.users;
-    }
-  } catch (err) {}
-  return INITIAL_DEMO_USERS;
+    const { ok, data } = await apiFetch('/api/users');
+    if (ok && data.success) return data.users || [];
+  } catch {
+    // Ignore
+  }
+  return [];
 }
 
 export async function createUser(userData: {
@@ -227,45 +769,47 @@ export async function createUser(userData: {
   role: AccessRole;
   department: string;
   password: string;
+  requireVerification?: boolean;
 }): Promise<{ success: boolean; user?: UserAccount; error?: string }> {
   try {
-    const res = await fetch('/api/users', {
+    const { ok, data } = await apiFetch('/api/users', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(userData),
     });
-    const data = await res.json();
-    if (data.success) return { success: true, user: data.user };
+    if (ok && data.success) return { success: true, user: data.user };
     return { success: false, error: data.error || 'Failed to create user' };
   } catch (err: any) {
     return { success: false, error: err.message };
   }
 }
 
-export async function resetUserPassword(userId: string, newPassword: string): Promise<{ success: boolean; error?: string; message?: string }> {
+export async function resetUserPassword(
+  userId: string,
+  newPassword: string
+): Promise<{ success: boolean; error?: string; message?: string }> {
   try {
-    const res = await fetch('/api/users/reset-password', {
+    const { ok, data } = await apiFetch('/api/users/reset-password', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ userId, newPassword }),
     });
-    const data = await res.json();
-    if (data.success) return { success: true, message: data.message };
+    if (ok && data.success) return { success: true, message: data.message };
     return { success: false, error: data.error || 'Failed to reset password' };
   } catch (err: any) {
     return { success: false, error: err.message };
   }
 }
 
-export async function toggleUserStatus(userId: string, status: 'Active' | 'Suspended', role?: AccessRole): Promise<{ success: boolean; error?: string }> {
+export async function toggleUserStatus(
+  userId: string,
+  status: 'Active' | 'Suspended',
+  role?: AccessRole
+): Promise<{ success: boolean; user?: UserAccount; error?: string }> {
   try {
-    const res = await fetch('/api/users/status', {
+    const { ok, data } = await apiFetch('/api/users/status', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ userId, status, role }),
     });
-    const data = await res.json();
-    return { success: !!data.success, error: data.error };
+    return { success: ok && !!data.success, user: data.user, error: data.error };
   } catch (err: any) {
     return { success: false, error: err.message };
   }
@@ -273,9 +817,170 @@ export async function toggleUserStatus(userId: string, status: 'Active' | 'Suspe
 
 export async function deleteUser(userId: string): Promise<{ success: boolean; error?: string }> {
   try {
-    const res = await fetch(`/api/users/${userId}`, { method: 'DELETE' });
-    const data = await res.json();
-    return { success: !!data.success, error: data.error };
+    const { ok, data } = await apiFetch(`/api/users/${userId}`, { method: 'DELETE' });
+    return { success: ok && !!data.success, error: data.error };
+  } catch (err: any) {
+    return { success: false, error: err.message };
+  }
+}
+
+export async function adminSendVerificationOtp(
+  userId: string
+): Promise<{ success: boolean; message?: string; error?: string; smtpConfigured?: boolean }> {
+  try {
+    const { ok, data } = await apiFetch(`/api/users/${userId}/send-verification`, {
+      method: 'POST',
+    });
+    return {
+      success: ok && !!data.success,
+      message: data.message,
+      error: data.error,
+      smtpConfigured: data.smtpConfigured,
+    };
+  } catch (err: any) {
+    return { success: false, error: err.message };
+  }
+}
+
+export async function adminSetUserVerification(
+  userId: string,
+  emailVerified: boolean
+): Promise<{ success: boolean; user?: UserAccount; message?: string; error?: string }> {
+  try {
+    const { ok, data } = await apiFetch(`/api/users/${userId}/verification`, {
+      method: 'POST',
+      body: JSON.stringify({ emailVerified }),
+    });
+    return {
+      success: ok && !!data.success,
+      user: data.user,
+      message: data.message,
+      error: data.error,
+    };
+  } catch (err: any) {
+    return { success: false, error: err.message };
+  }
+}
+
+export async function adminSetUserApproval(
+  userId: string,
+  approvalStatus: ApprovalStatus
+): Promise<{ success: boolean; user?: UserAccount; message?: string; error?: string }> {
+  try {
+    const { ok, data } = await apiFetch(`/api/users/${userId}/approval`, {
+      method: 'POST',
+      body: JSON.stringify({ approvalStatus }),
+    });
+    return {
+      success: ok && !!data.success,
+      user: data.user,
+      message: data.message,
+      error: data.error,
+    };
+  } catch (err: any) {
+    return { success: false, error: err.message };
+  }
+}
+
+export async function adminUnlockUser(
+  userId: string
+): Promise<{ success: boolean; user?: UserAccount; message?: string; error?: string }> {
+  try {
+    const { ok, data } = await apiFetch(`/api/users/${userId}/unlock`, {
+      method: 'POST',
+    });
+    return {
+      success: ok && !!data.success,
+      user: data.user,
+      message: data.message,
+      error: data.error,
+    };
+  } catch (err: any) {
+    return { success: false, error: err.message };
+  }
+}
+
+// -------------------------------------------------------------
+// ADMIN SECURITY CENTER API CALLS
+// -------------------------------------------------------------
+export interface SecurityOverview {
+  totalUsers: number;
+  verifiedCount: number;
+  pendingVerifyCount: number;
+  pendingApprovalCount?: number;
+  inactiveCount: number;
+  lockedCount: number;
+  unackAlertsCount: number;
+  smtpConfigured: boolean;
+  config: {
+    requireEmailVerification: boolean;
+    requireAdminApproval?: boolean;
+    enforceAdmin2FA?: boolean;
+  };
+}
+
+export async function fetchSecurityOverview(): Promise<SecurityOverview | null> {
+  try {
+    const { ok, data } = await apiFetch('/api/admin/security/overview');
+    if (ok && data.success) return data.overview;
+  } catch {
+    // Ignore
+  }
+  return null;
+}
+
+export async function fetchLoginHistory(): Promise<LoginHistoryEntry[]> {
+  try {
+    const { ok, data } = await apiFetch('/api/admin/security/history');
+    if (ok && data.success) return data.history || [];
+  } catch {
+    // Ignore
+  }
+  return [];
+}
+
+export async function fetchSecurityAlerts(): Promise<SecurityAlert[]> {
+  try {
+    const { ok, data } = await apiFetch('/api/admin/security/alerts');
+    if (ok && data.success) return data.alerts || [];
+  } catch {
+    // Ignore
+  }
+  return [];
+}
+
+export async function acknowledgeAlert(alertId: string): Promise<boolean> {
+  try {
+    const { ok, data } = await apiFetch(`/api/admin/security/alerts/${alertId}/ack`, {
+      method: 'POST',
+    });
+    return ok && !!data.success;
+  } catch {
+    return false;
+  }
+}
+
+export async function fetchSecurityLogs(): Promise<SecurityActivityLog[]> {
+  try {
+    const { ok, data } = await apiFetch('/api/admin/security/logs');
+    if (ok && data.success) return data.logs || [];
+  } catch {
+    // Ignore
+  }
+  return [];
+}
+
+export async function updateSecurityPolicy(partial: {
+  requireEmailVerification?: boolean;
+  requireAdminApproval?: boolean;
+  enforceAdmin2FA?: boolean;
+}): Promise<{ success: boolean; config?: SecurityOverview['config']; error?: string }> {
+  try {
+    const { ok, data } = await apiFetch('/api/admin/security/config', {
+      method: 'POST',
+      body: JSON.stringify(partial),
+    });
+    return { success: ok && !!data.success, config: data.config, error: data.error };
   } catch (err: any) {
     return { success: false, error: err.message };
   }
@@ -286,12 +991,11 @@ export async function deleteUser(userId: string): Promise<{ success: boolean; er
 // -------------------------------------------------------------
 export async function fetchShareLinks(): Promise<SharedAccessLink[]> {
   try {
-    const res = await fetch('/api/shares');
-    if (res.ok) {
-      const data = await res.json();
-      if (data.success) return data.shares;
-    }
-  } catch (err) {}
+    const { ok, data } = await apiFetch('/api/shares');
+    if (ok && data.success) return data.shares || [];
+  } catch {
+    // Ignore
+  }
   return [];
 }
 
@@ -305,24 +1009,23 @@ export async function createShareLink(payload: {
   createdBy: string;
 }): Promise<{ success: boolean; share?: SharedAccessLink; error?: string }> {
   try {
-    const res = await fetch('/api/shares', {
+    const { ok, data } = await apiFetch('/api/shares', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    const data = await res.json();
-    if (data.success) return { success: true, share: data.share };
+    if (ok && data.success) return { success: true, share: data.share };
     return { success: false, error: data.error || 'Failed to create share link' };
   } catch (err: any) {
     return { success: false, error: err.message };
   }
 }
 
-export async function toggleShareLinkRevoke(shareId: string): Promise<{ success: boolean; status?: string; error?: string }> {
+export async function toggleShareLinkRevoke(
+  shareId: string
+): Promise<{ success: boolean; status?: string; error?: string }> {
   try {
-    const res = await fetch(`/api/shares/${shareId}/revoke`, { method: 'POST' });
-    const data = await res.json();
-    if (data.success) return { success: true, status: data.status };
+    const { ok, data } = await apiFetch(`/api/shares/${shareId}/revoke`, { method: 'POST' });
+    if (ok && data.success) return { success: true, status: data.status };
     return { success: false, error: data.error };
   } catch (err: any) {
     return { success: false, error: err.message };
@@ -331,9 +1034,8 @@ export async function toggleShareLinkRevoke(shareId: string): Promise<{ success:
 
 export async function deleteShareLink(shareId: string): Promise<{ success: boolean; error?: string }> {
   try {
-    const res = await fetch(`/api/shares/${shareId}`, { method: 'DELETE' });
-    const data = await res.json();
-    return { success: !!data.success, error: data.error };
+    const { ok, data } = await apiFetch(`/api/shares/${shareId}`, { method: 'DELETE' });
+    return { success: ok && !!data.success, error: data.error };
   } catch (err: any) {
     return { success: false, error: err.message };
   }
@@ -358,7 +1060,7 @@ export function validateAndProcessLogoFile(file: File): Promise<{
       });
     }
 
-    const maxBytes = 5 * 1024 * 1024; // 5 MB
+    const maxBytes = 5 * 1024 * 1024;
     if (file.size > maxBytes) {
       return resolve({
         valid: false,
@@ -370,6 +1072,22 @@ export function validateAndProcessLogoFile(file: File): Promise<{
     reader.onload = (e) => {
       const dataUrl = e.target?.result as string;
       if (file.type === 'image/svg+xml') {
+        try {
+          const commaIdx = dataUrl.indexOf(',');
+          const payload = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : '';
+          const decoded = /;base64,/i.test(dataUrl) ? atob(payload) : decodeURIComponent(payload);
+          if (/<script\b|\bon[a-z]+\s*=|javascript:|<foreignObject\b/i.test(decoded)) {
+            return resolve({
+              valid: false,
+              error: 'SVG logo contains disallowed active content. Please upload a clean SVG, PNG, JPG, or WebP image.',
+            });
+          }
+        } catch {
+          return resolve({
+            valid: false,
+            error: 'Could not validate SVG image file.',
+          });
+        }
         resolve({
           valid: true,
           dataUrl,
@@ -399,9 +1117,7 @@ export function validateAndProcessLogoFile(file: File): Promise<{
   });
 }
 
-// -------------------------------------------------------------
-// DEMO MODE & EVALUATION CREDENTIAL SELECTOR HELPERS
-// -------------------------------------------------------------
+// Legacy stubs (kept disabled for safety)
 export interface DemoAccountInfo {
   username: string;
   role: AccessRole;
@@ -409,60 +1125,6 @@ export interface DemoAccountInfo {
   department: string;
 }
 
-export async function fetchDemoStatus(): Promise<{ demoModeEnabled: boolean; accounts: DemoAccountInfo[] }> {
-  try {
-    const res = await fetch('/api/auth/demo-status');
-    if (res.ok) {
-      const data = await res.json();
-      return {
-        demoModeEnabled: !!data.demoModeEnabled,
-        accounts: data.accounts || [],
-      };
-    }
-  } catch (err) {
-    console.warn('Demo status fetch error, using evaluation defaults:', err);
-  }
-  return {
-    demoModeEnabled: true,
-    accounts: [
-      { username: 'admin', role: 'Admin', label: 'Administrator', department: 'Quality Assurance & Compliance' },
-      { username: 'qms.manager', role: 'QMS Manager', label: 'QMS Manager', department: 'Quality Management System' },
-      { username: 'auditor', role: 'Auditor', label: 'Lead Auditor', department: 'Floor Quality & Audit Execution' },
-      { username: 'viewer', role: 'Viewer', label: 'Buyer Viewer', department: 'Buyer Technical Audit & Sourcing' },
-    ],
-  };
-}
-
-export async function fetchDemoCredentials(
-  username: string
-): Promise<{ success: boolean; username?: string; password?: string; role?: string; label?: string; error?: string }> {
-  try {
-    const res = await fetch(`/api/auth/demo-credentials?username=${encodeURIComponent(username)}`);
-    const data = await res.json();
-    if (res.ok && data.success) {
-      return data;
-    }
-    return { success: false, error: data.error || 'Demo credentials unavailable' };
-  } catch (err: any) {
-    return { success: false, error: err.message || 'Failed to fetch demo credentials' };
-  }
-}
-
-export async function toggleDemoMode(
-  enabled: boolean
-): Promise<{ success: boolean; demoModeEnabled?: boolean; message?: string; error?: string }> {
-  try {
-    const res = await fetch('/api/auth/demo-mode', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ enabled }),
-    });
-    const data = await res.json();
-    if (res.ok && data.success) {
-      return data;
-    }
-    return { success: false, error: data.error || 'Failed to update demo mode status' };
-  } catch (err: any) {
-    return { success: false, error: err.message };
-  }
+export async function toggleDemoMode(): Promise<{ success: boolean; error?: string }> {
+  return { success: false, error: 'Demo mode has been disabled for production security.' };
 }

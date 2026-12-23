@@ -124,7 +124,7 @@ export const ISOClauseMatrixView: React.FC<ISOClauseMatrixViewProps> = ({
                 {/* Sweater Industry Application */}
                 <div className="mt-3 p-2.5 bg-slate-50 rounded-lg border border-slate-200/80 text-xs">
                   <strong className="text-slate-800 block text-[11px] uppercase tracking-wider mb-1 font-bold">
-                    Sweater Factory Application:
+                    Manufacturing &amp; QMS Application:
                   </strong>
                   <span className="text-slate-600 leading-relaxed">
                     {clause.sweaterIndustryApplication}

@@ -15,9 +15,13 @@ import {
   Building2,
   CheckCircle2,
   Share2,
-  LogOut
+  LogOut,
+  User,
+  Search,
+  Crown
 } from 'lucide-react';
 import { UserRole, FactorySettings } from '../types/audit';
+import { APP_NAME } from '../data/defaultSettings';
 
 interface NavbarProps {
   currentTab: string;
@@ -37,6 +41,11 @@ interface NavbarProps {
   factorySettings: FactorySettings;
   onOpenAccessManagement: () => void;
   onLogout?: () => void;
+  onSearch?: (query: string) => void;
+  isSuperAdmin?: boolean;
+  canExportReports?: boolean;
+  canManageFactories?: boolean;
+  canManageUsers?: boolean;
 }
 
 export const Navbar: React.FC<NavbarProps> = ({
@@ -57,6 +66,11 @@ export const Navbar: React.FC<NavbarProps> = ({
   factorySettings,
   onOpenAccessManagement,
   onLogout,
+  onSearch,
+  isSuperAdmin,
+  canExportReports = true,
+  canManageFactories = true,
+  canManageUsers = true,
 }) => {
   const getTabLabel = (tab: string) => {
     switch (tab) {
@@ -66,7 +80,8 @@ export const Navbar: React.FC<NavbarProps> = ({
       case 'capa': return language === 'EN' ? 'CAPA Management' : 'কাপা ব্যবস্থাপনা';
       case 'iso': return language === 'EN' ? 'ISO 9001 Alignment' : 'আইএসও ৯০০১ ম্যাট্রিক্স';
       case 'excel-report': return language === 'EN' ? 'Excel Report Center (9 Sheets)' : 'এক্সেল রিপোর্ট সেন্টার';
-      case 'settings': return language === 'EN' ? 'Factory Branding & Settings' : 'ফ্যাক্টরি ব্র্যান্ডিং ও সেটিংস';
+      case 'settings': return language === 'EN' ? 'Factory Profile & Settings' : 'ফ্যাক্টরি প্রোফাইল ও সেটিংস';
+      case 'super-admin': return language === 'EN' ? 'Super Admin Control Panel' : 'সুপার অ্যাডমিন কন্ট্রোল প্যানেল';
       default: return 'Overview';
     }
   };
@@ -96,13 +111,10 @@ export const Navbar: React.FC<NavbarProps> = ({
           )}
           <div className="min-w-0">
             <div className="text-xs font-bold text-white tracking-tight truncate flex items-center space-x-1.5">
-              <span>{factorySettings?.factoryName ? factorySettings.factoryName.split(' ')[0] : 'Sweater'} QMS</span>
-              <span className="text-[9px] px-1 py-0.2 rounded bg-emerald-500/20 text-emerald-300 font-semibold border border-emerald-500/30">
-                ISO 9001
-              </span>
+              <span className="truncate">{APP_NAME}</span>
             </div>
             <p className="text-[10px] text-slate-300 truncate font-medium">
-              {factorySettings?.factoryName || 'Apex Sweater Mills Ltd.'}
+              {factorySettings?.factoryName || (language === 'EN' ? 'Factory Profile' : 'ফ্যাক্টরি প্রোফাইল')}
             </p>
           </div>
         </div>
@@ -135,6 +147,29 @@ export const Navbar: React.FC<NavbarProps> = ({
             <Globe className="w-3.5 h-3.5 text-sky-400" />
             <span>{language === 'EN' ? 'বাং' : 'EN'}</span>
           </button>
+
+          {onLogout && (
+            <button
+              onClick={onLogout}
+              className="p-1.5 bg-slate-800 hover:bg-red-700 text-white rounded-lg min-h-[36px] min-w-[36px] flex items-center justify-center transition-colors"
+              title="Logout"
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* SEARCH BAR (Mobile & Desktop) */}
+      <div className="bg-slate-50 border-b border-slate-200 px-3 py-2 flex items-center">
+        <div className="relative flex-1 max-w-2xl mx-auto">
+          <input
+            type="text"
+            placeholder={language === 'EN' ? "Search findings, checklist items, or CAPA..." : "অডিট ফলাফল বা চেকলিস্ট খুঁজুন..."}
+            className="w-full pl-9 pr-4 py-1.5 bg-white border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 transition-all"
+            onChange={(e) => onSearch?.(e.target.value)}
+          />
+          <Search className="absolute left-3 top-2 w-4 h-4 text-slate-400" />
         </div>
       </div>
 
@@ -144,11 +179,11 @@ export const Navbar: React.FC<NavbarProps> = ({
       <div className="hidden lg:flex items-center justify-between px-6 h-14">
         {/* Breadcrumb Trail with Factory Name */}
         <div className="flex items-center space-x-2 text-xs text-slate-500">
-          <span 
-            className="font-bold text-slate-800 hover:text-blue-600 cursor-pointer transition-colors" 
+          <span
+            className="font-bold text-slate-800 hover:text-blue-600 cursor-pointer transition-colors"
             onClick={() => setCurrentTab('dashboard')}
           >
-            {factorySettings?.factoryName || 'Apex Sweater Mills'}
+            {factorySettings?.factoryName || APP_NAME}
           </span>
           <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
           <span className="font-mono bg-slate-100 text-slate-700 px-1.5 py-0.5 rounded font-medium">
@@ -160,31 +195,48 @@ export const Navbar: React.FC<NavbarProps> = ({
           </span>
         </div>
 
-        {/* Right Actions: Share Link, Settings, Critical Alerts & Export */}
+        {/* Right Actions: Super Admin, Share Link, Settings, Critical Alerts & Export */}
         <div className="flex items-center space-x-2.5">
-          {/* Quick Share Button */}
-          <button
-            onClick={onOpenAccessManagement}
-            className="flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 text-xs font-bold transition-all shadow-xs active:scale-95"
-            title="Create or manage password-protected shareable links"
-          >
-            <Share2 className="w-3.5 h-3.5 text-blue-600" />
-            <span>Share App</span>
-          </button>
+          {isSuperAdmin && (
+            <button
+              onClick={() => setCurrentTab('super-admin')}
+              className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all border ${
+                currentTab === 'super-admin'
+                  ? 'bg-amber-500 text-slate-950 border-amber-600'
+                  : 'bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-200'
+              }`}
+              title="Open Super Admin Control Panel"
+            >
+              <Crown className="w-3.5 h-3.5" />
+              <span>Super Admin</span>
+            </button>
+          )}
 
-          {/* Quick Settings Button */}
-          <button
-            onClick={() => setCurrentTab('settings')}
-            className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold transition-all border ${
-              currentTab === 'settings'
-                ? 'bg-blue-600 text-white border-blue-700 font-bold'
-                : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'
-            }`}
-            title="Factory Branding & Settings"
-          >
-            <Building2 className="w-3.5 h-3.5 text-slate-500" />
-            <span>Settings</span>
-          </button>
+          {canManageUsers && (
+            <button
+              onClick={onOpenAccessManagement}
+              className="flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 text-xs font-bold transition-all shadow-xs active:scale-95"
+              title="Create or manage password-protected shareable links"
+            >
+              <Share2 className="w-3.5 h-3.5 text-blue-600" />
+              <span>Share App</span>
+            </button>
+          )}
+
+          {canManageFactories && (
+            <button
+              onClick={() => setCurrentTab('settings')}
+              className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold transition-all border ${
+                currentTab === 'settings'
+                  ? 'bg-blue-600 text-white border-blue-700 font-bold'
+                  : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'
+              }`}
+              title="Factory Branding & Settings"
+            >
+              <Building2 className="w-3.5 h-3.5 text-slate-500" />
+              <span>Settings</span>
+            </button>
+          )}
 
           {criticalCount > 0 && (
             <button
@@ -196,23 +248,51 @@ export const Navbar: React.FC<NavbarProps> = ({
             </button>
           )}
 
-          <button
-            onClick={onExportExcel}
-            className="flex items-center space-x-1.5 px-3.5 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-xs font-bold transition-all shadow-xs"
-            title="Download full 9-worksheet Excel report"
-          >
-            <Download className="w-3.5 h-3.5 text-emerald-600" />
-            <span>Export Excel (.xlsx)</span>
-          </button>
+          {canExportReports && (
+            <>
+              <button
+                onClick={onExportExcel}
+                className="flex items-center space-x-1.5 px-3.5 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-xs font-bold transition-all shadow-xs"
+                title="Download full 9-worksheet Excel report"
+              >
+                <Download className="w-3.5 h-3.5 text-emerald-600" />
+                <span>Export Excel (.xlsx)</span>
+              </button>
 
-          <button
-            onClick={onOpenPrintReport}
-            className="flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 text-xs font-semibold transition-all shadow-xs"
-            title="Open printable official audit report"
-          >
-            <Printer className="w-3.5 h-3.5 text-slate-600" />
-            <span>Print Report</span>
-          </button>
+              <button
+                onClick={onOpenPrintReport}
+                className="flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 text-xs font-semibold transition-all shadow-xs"
+                title="Open printable official audit report"
+              >
+                <Printer className="w-3.5 h-3.5 text-slate-600" />
+                <span>Print Report</span>
+              </button>
+            </>
+          )}
+
+          {/* User Profile & Logout Section */}
+          <div className="h-8 w-px bg-slate-200 mx-1" />
+          
+          <div className="flex items-center space-x-1.5 ml-1">
+            <button
+              onClick={() => setCurrentTab('about-developer')}
+              className="p-2 rounded-xl bg-slate-100 hover:bg-blue-50 text-slate-500 hover:text-blue-600 border border-slate-200 transition-all group"
+              title="About Developer"
+            >
+              <User className="w-4 h-4 group-hover:scale-110 transition-transform" />
+            </button>
+
+            {onLogout && (
+              <button
+                onClick={onLogout}
+                className="flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-red-700 text-white text-xs font-bold transition-all shadow-md active:scale-95"
+                title="Secure Logout"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                <span>Logout</span>
+              </button>
+            )}
+          </div>
         </div>
       </div>
     </header>

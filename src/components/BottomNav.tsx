@@ -17,7 +17,7 @@ import {
 } from 'lucide-react';
 import { UserRole } from '../types/audit';
 
-import { Building2, Share2, LogOut } from 'lucide-react';
+import { Building2, Share2, LogOut, User, Crown, Briefcase } from 'lucide-react';
 
 interface BottomNavProps {
   currentTab: string;
@@ -34,6 +34,7 @@ interface BottomNavProps {
   lastSavedText?: string;
   onOpenAccessManagement: () => void;
   onLogout?: () => void;
+  isSuperAdmin?: boolean;
 }
 
 export const BottomNav: React.FC<BottomNavProps> = ({
@@ -51,16 +52,15 @@ export const BottomNav: React.FC<BottomNavProps> = ({
   lastSavedText,
   onOpenAccessManagement,
   onLogout,
+  isSuperAdmin,
 }) => {
   const [isMoreMenuOpen, setIsMoreMenuOpen] = useState<boolean>(false);
 
   const roles: UserRole[] = [
-    'Super Administrator',
-    'QMS Manager',
-    'QMS Executive / Auditor',
-    'Department Head',
-    'CAPA Responsible Person',
-    'Management Viewer',
+    'Super Admin',
+    'Manager',
+    'Executive / Officer',
+    'Top Management',
   ];
 
   const navItems = [
@@ -133,20 +133,35 @@ export const BottomNav: React.FC<BottomNavProps> = ({
 
             {/* Quick Actions Grid */}
             <div className="grid grid-cols-2 gap-2.5">
+              {isSuperAdmin && (
+                <button
+                  onClick={() => handleTabSelect('super-admin')}
+                  className="col-span-2 flex items-center space-x-2.5 p-3 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-950 border border-amber-300 text-left min-h-[48px] active:scale-98 transition-all"
+                >
+                  <Crown className="w-5 h-5 text-amber-600 shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-xs font-extrabold truncate">Super Admin Control Panel</div>
+                    <div className="text-[10px] text-amber-800 truncate">Users, Approvals, Roles & Google Sheets</div>
+                  </div>
+                </button>
+              )}
+
               {/* Share Application */}
-              <button
-                onClick={() => {
-                  setIsMoreMenuOpen(false);
-                  onOpenAccessManagement();
-                }}
-                className="flex items-center space-x-2.5 p-3 rounded-xl bg-blue-50 hover:bg-blue-100 text-blue-900 border border-blue-200 text-left min-h-[48px] active:scale-98 transition-all"
-              >
-                <Share2 className="w-5 h-5 text-blue-600 shrink-0" />
-                <div className="min-w-0">
-                  <div className="text-xs font-bold truncate">Share App Link</div>
-                  <div className="text-[10px] text-blue-700 truncate">Password & Roles</div>
-                </div>
-              </button>
+              {isSuperAdmin && (
+                <button
+                  onClick={() => {
+                    setIsMoreMenuOpen(false);
+                    onOpenAccessManagement();
+                  }}
+                  className="flex items-center space-x-2.5 p-3 rounded-xl bg-blue-50 hover:bg-blue-100 text-blue-900 border border-blue-200 text-left min-h-[48px] active:scale-98 transition-all"
+                >
+                  <Share2 className="w-5 h-5 text-blue-600 shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold truncate">Share App Link</div>
+                    <div className="text-[10px] text-blue-700 truncate">Password & Roles</div>
+                  </div>
+                </button>
+              )}
 
               {/* Factory Branding & Settings */}
               <button
@@ -172,6 +187,19 @@ export const BottomNav: React.FC<BottomNavProps> = ({
                 <div className="min-w-0">
                   <div className="text-xs font-bold truncate">ISO 9001 Matrix</div>
                   <div className="text-[10px] text-purple-700 truncate">Clause Gap Analysis</div>
+                </div>
+              </button>
+
+              <button
+                onClick={() => {
+                  handleTabSelect('jobs');
+                }}
+                className="flex items-center space-x-2.5 p-3 rounded-xl bg-blue-50 hover:bg-blue-100 text-blue-950 border border-amber-300 text-left min-h-[48px] active:scale-98 transition-all"
+              >
+                <Briefcase className="w-5 h-5 text-blue-700 shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-xs font-bold truncate">QMS Jobs</div>
+                  <div className="text-[10px] text-blue-700 truncate">Published Circulars</div>
                 </div>
               </button>
 
@@ -216,28 +244,48 @@ export const BottomNav: React.FC<BottomNavProps> = ({
                   <div className="text-[10px] text-slate-600 truncate">19 Factory Modules</div>
                 </div>
               </button>
+
+              <button
+                onClick={() => {
+                  handleTabSelect('about-developer');
+                }}
+                className="flex items-center space-x-2.5 p-3 rounded-xl bg-slate-100 hover:bg-blue-50 text-slate-900 border border-slate-200 text-left min-h-[48px] active:scale-98 transition-all group"
+              >
+                <User className="w-5 h-5 text-blue-600 shrink-0 group-hover:scale-110 transition-transform" />
+                <div className="min-w-0">
+                  <div className="text-xs font-bold truncate">About Developer</div>
+                  <div className="text-[10px] text-slate-500 truncate">Robin Hossain</div>
+                </div>
+              </button>
+
+              {onLogout && (
+                <button
+                  onClick={() => {
+                    setIsMoreMenuOpen(false);
+                    onLogout();
+                  }}
+                  className="flex items-center space-x-2.5 p-3 rounded-xl bg-red-50 hover:bg-red-100 text-red-900 border border-red-100 text-left min-h-[48px] active:scale-98 transition-all"
+                >
+                  <LogOut className="w-5 h-5 text-red-600 shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold truncate">Logout</div>
+                    <div className="text-[10px] text-red-700 truncate">Securely end session</div>
+                  </div>
+                </button>
+              )}
             </div>
 
-            {/* Role & Language Controls */}
+            {/* Assigned Role & Language Controls */}
             <div className="p-3.5 bg-slate-50 rounded-2xl border border-slate-200 space-y-3">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-bold text-slate-700 flex items-center space-x-1.5">
                   <UserCheck className="w-4 h-4 text-blue-600" />
-                  <span>{language === 'EN' ? 'Active User Role' : 'ব্যবহারকারীর রোল'}</span>
+                  <span>{language === 'EN' ? 'Assigned Role' : 'নির্ধারিত রোল'}</span>
                 </span>
-                <span className="text-[10px] text-slate-500 font-mono">Simulate Permissions</span>
+                <span className="px-2.5 py-1 rounded-lg bg-white border border-slate-300 text-xs font-bold text-slate-900">
+                  {userRole}
+                </span>
               </div>
-              <select
-                value={userRole}
-                onChange={(e) => setUserRole(e.target.value as UserRole)}
-                className="w-full py-2.5 px-3 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-900 min-h-[44px] focus:ring-2 focus:ring-blue-500"
-              >
-                {roles.map((r) => (
-                  <option key={r} value={r}>
-                    {r}
-                  </option>
-                ))}
-              </select>
 
               <div className="flex items-center justify-between pt-1">
                 <span className="text-xs font-bold text-slate-700 flex items-center space-x-1.5">

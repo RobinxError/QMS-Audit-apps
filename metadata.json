@@ -1,6 +1,6 @@
 {
-  "name": "Sweater Factory Audit Management System",
-  "description": "Comprehensive Buyer Compliance & ISO 9001:2015 Audit Management System for Bangladeshi sweater manufacturing factories with checklist extraction, 19 factory sections, automated scoring, photo evidence, and CAPA tracking.",
+  "name": "Total QMS Audit Management",
+  "description": "Professional quality management and compliance audit platform with dynamic factory profiles, automated scoring, CAPA tracking, and Excel/PDF reporting.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

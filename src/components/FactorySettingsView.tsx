@@ -1,80 +1,58 @@
-import React, { useState, useRef } from 'react';
-import { 
-  Building2, 
-  Upload, 
-  Image as ImageIcon, 
-  Trash2, 
-  RotateCcw, 
-  Save, 
-  CheckCircle2, 
-  AlertCircle, 
-  Phone, 
-  Mail, 
-  Globe, 
-  MapPin, 
-  FileText, 
-  ShieldCheck, 
-  Users, 
+import React, { useState, useRef, useEffect } from 'react';
+import {
+  Building2,
+  Briefcase,
+  Upload,
+  Image as ImageIcon,
+  Trash2,
+  Save,
+  CheckCircle2,
+  AlertCircle,
+  Phone,
+  Mail,
+  Globe,
+  MapPin,
+  FileText,
+  ShieldCheck,
   Sparkles,
   Info,
-  Calendar,
   Award,
-  KeyRound,
-  ShieldAlert,
-  Lock,
-  Unlock
+  User,
+  Layers,
 } from 'lucide-react';
 import { FactorySettings, UserRole } from '../types/audit';
-import { DEFAULT_FACTORY_LOGO_SVG } from '../data/defaultSettings';
-import { validateAndProcessLogoFile, toggleDemoMode } from '../services/authService';
+import { validateAndProcessLogoFile } from '../services/authService';
+import { APP_NAME } from '../data/defaultSettings';
 
 interface FactorySettingsViewProps {
   settings: FactorySettings;
-  onSaveSettings: (newSettings: FactorySettings) => Promise<boolean>;
+  onSaveSettings: (newSettings: FactorySettings) => Promise<{ success: boolean; error?: string }>;
   userRole: UserRole;
   language: 'EN' | 'BN';
+  readOnly?: boolean;
 }
 
 export const FactorySettingsView: React.FC<FactorySettingsViewProps> = ({
   settings,
   onSaveSettings,
-  userRole,
   language,
+  readOnly = false,
 }) => {
   const [formData, setFormData] = useState<FactorySettings>({ ...settings });
-  const [logoPreview, setLogoPreview] = useState<string>(settings.factoryLogo || DEFAULT_FACTORY_LOGO_SVG);
+  const [logoPreview, setLogoPreview] = useState<string>(settings.factoryLogo || '');
   const [logoFileStats, setLogoFileStats] = useState<{ sizeKb?: number; dimensions?: { width: number; height: number } }>({});
   const [isSaving, setIsSaving] = useState(false);
   const [saveStatus, setSaveStatus] = useState<'idle' | 'success' | 'error'>('idle');
   const [statusMessage, setStatusMessage] = useState<string>('');
   const [logoError, setLogoError] = useState<string>('');
-  const [isDemoMode, setIsDemoMode] = useState<boolean>(settings.demoModeEnabled !== false);
-  const [isTogglingDemo, setIsTogglingDemo] = useState<boolean>(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const isAdmin = userRole === 'Super Administrator' || (userRole as string) === 'Admin';
+  const canEdit = !readOnly;
 
-  const handleToggleDemo = async () => {
-    setIsTogglingDemo(true);
-    try {
-      const nextVal = !isDemoMode;
-      const res = await toggleDemoMode(nextVal);
-      if (res.success) {
-        setIsDemoMode(nextVal);
-        setFormData((prev) => ({ ...prev, demoModeEnabled: nextVal }));
-        setStatusMessage(nextVal ? 'Demo Mode enabled for evaluation.' : 'Demo Mode disabled for production.');
-        setSaveStatus('success');
-      } else {
-        setStatusMessage(res.error || 'Failed to update Demo Mode');
-        setSaveStatus('error');
-      }
-    } catch (err: any) {
-      setStatusMessage('Error toggling Demo Mode');
-      setSaveStatus('error');
-    } finally {
-      setIsTogglingDemo(false);
-    }
-  };
+  useEffect(() => {
+    setFormData({ ...settings });
+    setLogoPreview(settings.factoryLogo || '');
+  }, [settings]);
 
   const handleInputChange = (field: keyof FactorySettings, value: string) => {
     setFormData((prev) => ({ ...prev, [field]: value }));
@@ -98,23 +76,33 @@ export const FactorySettingsView: React.FC<FactorySettingsViewProps> = ({
     setSaveStatus('idle');
   };
 
-  const handleResetToDefaultLogo = () => {
-    setLogoPreview(DEFAULT_FACTORY_LOGO_SVG);
-    setFormData((prev) => ({ ...prev, factoryLogo: DEFAULT_FACTORY_LOGO_SVG }));
-    setLogoFileStats({});
-    setLogoError('');
-  };
-
   const handleRemoveLogo = () => {
     setLogoPreview('');
     setFormData((prev) => ({ ...prev, factoryLogo: '' }));
     setLogoFileStats({});
+    setLogoError('');
+    if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!isAdmin) {
-      alert('Only authorized administrators can modify factory branding.');
+    if (!canEdit) {
+      setSaveStatus('error');
+      setStatusMessage(
+        language === 'EN'
+          ? 'Shared guest sessions cannot modify factory profiles.'
+          : 'শেয়ার্ড গেস্ট সেশন থেকে ফ্যাক্টরি প্রোফাইল পরিবর্তন করা যাবে না।'
+      );
+      return;
+    }
+
+    if (!formData.factoryName.trim()) {
+      setSaveStatus('error');
+      setStatusMessage(
+        language === 'EN'
+          ? 'Factory Name is required.'
+          : 'ফ্যাক্টরির নাম আবশ্যক।'
+      );
       return;
     }
 
@@ -123,21 +111,31 @@ export const FactorySettingsView: React.FC<FactorySettingsViewProps> = ({
     try {
       const updated: FactorySettings = {
         ...formData,
+        factoryName: formData.factoryName.trim(),
         factoryLogo: logoPreview,
         updatedAt: new Date().toISOString(),
       };
-      const ok = await onSaveSettings(updated);
-      if (ok) {
+      const result = await onSaveSettings(updated);
+      if (result.success) {
         setSaveStatus('success');
-        setStatusMessage(language === 'EN' ? 'Factory branding & settings saved successfully! All reports updated.' : 'ফ্যাক্টরি ব্র্যান্ডিং ও সেটিংস সফলভাবে সংরক্ষিত হয়েছে!');
+        setStatusMessage(
+          language === 'EN'
+            ? 'Your factory profile has been saved. All dashboards, Excel exports, and PDF reports are now updated.'
+            : 'আপনার ফ্যাক্টরি প্রোফাইল সফলভাবে সংরক্ষিত হয়েছে! সকল ড্যাশবোর্ড ও রিপোর্ট আপডেট হয়েছে।'
+        );
         setTimeout(() => setSaveStatus('idle'), 4000);
       } else {
         setSaveStatus('error');
-        setStatusMessage(language === 'EN' ? 'Failed to save settings. Please verify inputs.' : 'সেটিংস সংরক্ষণ ব্যর্থ হয়েছে।');
+        setStatusMessage(
+          result.error ||
+            (language === 'EN'
+              ? 'Failed to save profile. Please verify inputs.'
+              : 'প্রোফাইল সংরক্ষণ ব্যর্থ হয়েছে।')
+        );
       }
     } catch (err: any) {
       setSaveStatus('error');
-      setStatusMessage(err.message || 'Error occurred while saving settings.');
+      setStatusMessage(err?.message || 'Error occurred while saving profile.');
     } finally {
       setIsSaving(false);
     }
@@ -152,36 +150,36 @@ export const FactorySettingsView: React.FC<FactorySettingsViewProps> = ({
           <div>
             <div className="flex items-center space-x-2 text-xs font-bold text-blue-400 uppercase tracking-widest mb-1.5">
               <Building2 className="w-4 h-4" />
-              <span>{language === 'EN' ? 'Enterprise Facility Configuration' : 'এন্টারপ্রাইজ ফ্যাক্টরি কনফিগারেশন'}</span>
+              <span>{APP_NAME}</span>
             </div>
             <h1 className="text-xl sm:text-3xl font-extrabold text-white tracking-tight">
-              {language === 'EN' ? 'Factory Branding & Settings' : 'ফ্যাক্টরি ব্র্যান্ডিং ও সেটিংস'}
+              {language === 'EN' ? 'Factory Profile & Settings' : 'ফ্যাক্টরি প্রোফাইল ও সেটিংস'}
             </h1>
             <p className="text-slate-300 text-xs sm:text-sm mt-1 max-w-2xl leading-relaxed">
               {language === 'EN'
-                ? 'Configure factory profile, official logo, registration details, and contact person. Changes apply automatically to all audit documents, Excel exports, printable reports, and system dashboards.'
-                : 'ফ্যাক্টরির প্রোফাইল, লোগো, নিবন্ধন ও যোগাযোগের তথ্য পরিবর্তন করুন। এটি সকল অডিট ও রিপোর্টে স্বয়ংক্রিয়ভাবে প্রযোজ্য হবে।'}
+                ? 'Manage your own factory profile, logo, contact information, and optional compliance details. Changes apply strictly to your account, audits, Excel exports, and PDF reports.'
+                : 'আপনার নিজস্ব ফ্যাক্টরি প্রোফাইল, লোগো ও যোগাযোগের তথ্য আপডেট করুন। এটি শুধুমাত্র আপনার অ্যাকাউন্ট, অডিট ও রিপোর্টে প্রযোজ্য হবে।'}
             </p>
           </div>
 
           <div className="shrink-0 flex items-center space-x-2">
             <span className="px-3 py-1.5 rounded-xl bg-blue-500/20 text-blue-300 border border-blue-500/30 text-xs font-mono font-bold flex items-center space-x-1.5">
               <Award className="w-4 h-4 text-amber-400" />
-              <span>ISO 9001:2015</span>
+              <span>{formData.isoCertifications?.split(',')[0]?.trim() || 'ISO 9001:2015'}</span>
             </span>
           </div>
         </div>
       </div>
 
-      {/* Status Alert Toast */}
+      {/* Status Alert */}
       {saveStatus === 'success' && (
-        <div className="p-4 bg-emerald-50 border border-emerald-200 text-emerald-900 rounded-2xl flex items-center space-x-3 shadow-sm animate-fade-in text-xs sm:text-sm font-semibold">
+        <div className="p-4 bg-emerald-50 border border-emerald-200 text-emerald-900 rounded-2xl flex items-center space-x-3 shadow-sm text-xs sm:text-sm font-semibold">
           <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
           <span>{statusMessage}</span>
         </div>
       )}
       {saveStatus === 'error' && (
-        <div className="p-4 bg-red-50 border border-red-200 text-red-900 rounded-2xl flex items-center space-x-3 shadow-sm animate-fade-in text-xs sm:text-sm font-semibold">
+        <div className="p-4 bg-red-50 border border-red-200 text-red-900 rounded-2xl flex items-center space-x-3 shadow-sm text-xs sm:text-sm font-semibold">
           <AlertCircle className="w-5 h-5 text-red-600 shrink-0" />
           <span>{statusMessage}</span>
         </div>
@@ -197,38 +195,52 @@ export const FactorySettingsView: React.FC<FactorySettingsViewProps> = ({
               <div className="flex items-center space-x-2 pb-3 border-b border-slate-100">
                 <Building2 className="w-5 h-5 text-blue-600" />
                 <h2 className="text-base font-bold text-slate-900">
-                  {language === 'EN' ? 'Factory Identification & Legal Entity' : 'ফ্যাক্টরি পরিচিতি ও নিবন্ধন'}
+                  {language === 'EN' ? 'Factory & Company Information' : 'ফ্যাক্টরি ও কোম্পানির তথ্য'}
                 </h2>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div className="sm:col-span-2">
                   <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-                    {language === 'EN' ? 'Factory Full Legal Name' : 'ফ্যাক্টরির পূর্ণ আইনি নাম'} *
+                    {language === 'EN' ? 'Factory Name' : 'ফ্যাক্টরির নাম'} *
                   </label>
                   <input
                     type="text"
                     required
                     value={formData.factoryName}
                     onChange={(e) => handleInputChange('factoryName', e.target.value)}
-                    disabled={!isAdmin}
-                    placeholder="e.g. Apex Sweater Mills Limited"
+                    disabled={!canEdit}
+                    placeholder={language === 'EN' ? 'Enter your factory name' : 'আপনার ফ্যাক্টরির নাম লিখুন'}
                     className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm font-semibold text-slate-900 focus:bg-white focus:ring-2 focus:ring-blue-600 focus:outline-none transition-all disabled:opacity-70"
+                  />
+                </div>
+
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-bold text-slate-700 uppercase mb-1 flex items-center space-x-1">
+                    <Briefcase className="w-3.5 h-3.5 text-slate-400" />
+                    <span>{language === 'EN' ? 'Company Name' : 'কোম্পানির নাম'}</span>
+                  </label>
+                  <input
+                    type="text"
+                    value={formData.companyName || ''}
+                    onChange={(e) => handleInputChange('companyName', e.target.value)}
+                    disabled={!canEdit}
+                    placeholder={language === 'EN' ? 'Parent company or group name' : 'কোম্পানি বা গ্রুপের নাম'}
+                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm font-medium text-slate-900 focus:bg-white focus:ring-2 focus:ring-blue-600 focus:outline-none transition-all disabled:opacity-70"
                   />
                 </div>
 
                 <div>
                   <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-                    {language === 'EN' ? 'BGMEA / BKMEA Reg. No.' : 'বিজিএমইএ / বিকেএমইএ নম্বর'} *
+                    {language === 'EN' ? 'Registration Number' : 'নিবন্ধন নম্বর'}
                   </label>
                   <input
                     type="text"
-                    required
-                    value={formData.registrationNumber}
+                    value={formData.registrationNumber || ''}
                     onChange={(e) => handleInputChange('registrationNumber', e.target.value)}
-                    disabled={!isAdmin}
-                    placeholder="e.g. BGMEA-REG-20419"
-                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm font-semibold text-slate-900 focus:bg-white focus:ring-2 focus:ring-blue-600 focus:outline-none transition-all disabled:opacity-70"
+                    disabled={!canEdit}
+                    placeholder={language === 'EN' ? 'Trade / Association Reg. No.' : 'নিবন্ধন নম্বর লিখুন'}
+                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm font-medium text-slate-900 focus:bg-white focus:ring-2 focus:ring-blue-600 focus:outline-none transition-all disabled:opacity-70"
                   />
                 </div>
 
@@ -240,9 +252,9 @@ export const FactorySettingsView: React.FC<FactorySettingsViewProps> = ({
                     type="text"
                     value={formData.taxIdOrTin || ''}
                     onChange={(e) => handleInputChange('taxIdOrTin', e.target.value)}
-                    disabled={!isAdmin}
-                    placeholder="e.g. TIN-8931-4029-1029"
-                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm font-semibold text-slate-900 focus:bg-white focus:ring-2 focus:ring-blue-600 focus:outline-none transition-all disabled:opacity-70"
+                    disabled={!canEdit}
+                    placeholder={language === 'EN' ? 'Optional license or tax ID' : 'ঐচ্ছিক ট্যাক্স আইডি'}
+                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm font-medium text-slate-900 focus:bg-white focus:ring-2 focus:ring-blue-600 focus:outline-none transition-all disabled:opacity-70"
                   />
                 </div>
 
@@ -254,8 +266,8 @@ export const FactorySettingsView: React.FC<FactorySettingsViewProps> = ({
                     type="text"
                     value={formData.tagline || ''}
                     onChange={(e) => handleInputChange('tagline', e.target.value)}
-                    disabled={!isAdmin}
-                    placeholder="e.g. Excellence in Export Knitwear & Sustainable Quality Management"
+                    disabled={!canEdit}
+                    placeholder={language === 'EN' ? 'Short quality statement or tagline' : 'সংক্ষিপ্ত মান বিবৃতি'}
                     className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm font-medium text-slate-900 focus:bg-white focus:ring-2 focus:ring-blue-600 focus:outline-none transition-all disabled:opacity-70"
                   />
                 </div>
@@ -268,23 +280,38 @@ export const FactorySettingsView: React.FC<FactorySettingsViewProps> = ({
                     type="text"
                     value={formData.establishedYear || ''}
                     onChange={(e) => handleInputChange('establishedYear', e.target.value)}
-                    disabled={!isAdmin}
-                    placeholder="e.g. 2008"
+                    disabled={!canEdit}
+                    placeholder={language === 'EN' ? 'e.g. 2015' : 'যেমন: ২০১৫'}
                     className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm font-medium text-slate-900 focus:bg-white focus:ring-2 focus:ring-blue-600 focus:outline-none transition-all disabled:opacity-70"
                   />
                 </div>
 
                 <div>
                   <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-                    {language === 'EN' ? 'Total Workforce & Capacity' : 'কর্মীবাহিনী ও যন্ত্রপাতি'}
+                    {language === 'EN' ? 'Workforce & Capacity' : 'কর্মীবাহিনী ও সক্ষমতা'}
                   </label>
                   <input
                     type="text"
                     value={formData.totalWorkforce || ''}
                     onChange={(e) => handleInputChange('totalWorkforce', e.target.value)}
-                    disabled={!isAdmin}
-                    placeholder="e.g. 1,850 Workers • 450 Computerized Knitting Machines"
+                    disabled={!canEdit}
+                    placeholder={language === 'EN' ? 'Optional workforce & machine info' : 'কর্মী ও মেশিন সংখ্যা'}
                     className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm font-medium text-slate-900 focus:bg-white focus:ring-2 focus:ring-blue-600 focus:outline-none transition-all disabled:opacity-70"
+                  />
+                </div>
+
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-bold text-slate-700 uppercase mb-1 flex items-center space-x-1">
+                    <FileText className="w-3.5 h-3.5 text-slate-400" />
+                    <span>{language === 'EN' ? 'Additional Information (Optional)' : 'অতিরিক্ত তথ্য (ঐচ্ছিক)'}</span>
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={formData.additionalInfo || ''}
+                    onChange={(e) => handleInputChange('additionalInfo', e.target.value)}
+                    disabled={!canEdit}
+                    placeholder={language === 'EN' ? 'Any extra factory or compliance notes to include in reports' : 'রিপোর্টে যুক্ত করার মতো অতিরিক্ত তথ্য'}
+                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm font-medium text-slate-900 focus:bg-white focus:ring-2 focus:ring-blue-600 focus:outline-none transition-all disabled:opacity-70 resize-none"
                   />
                 </div>
               </div>
@@ -295,38 +322,66 @@ export const FactorySettingsView: React.FC<FactorySettingsViewProps> = ({
               <div className="flex items-center space-x-2 pb-3 border-b border-slate-100">
                 <MapPin className="w-5 h-5 text-blue-600" />
                 <h2 className="text-base font-bold text-slate-900">
-                  {language === 'EN' ? 'Factory Location & Official Contacts' : 'কারখানার ঠিকানা ও যোগাযোগ'}
+                  {language === 'EN' ? 'Factory Address & Official Contacts' : 'কারখানার ঠিকানা ও যোগাযোগ'}
                 </h2>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div className="sm:col-span-2">
                   <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-                    {language === 'EN' ? 'Plant Physical Address & Industrial Belt' : 'কারখানার পূর্ণ ঠিকানা'} *
+                    {language === 'EN' ? 'Factory Address' : 'কারখানার ঠিকানা'}
                   </label>
                   <textarea
                     rows={2}
-                    required
-                    value={formData.factoryAddress}
+                    value={formData.factoryAddress || ''}
                     onChange={(e) => handleInputChange('factoryAddress', e.target.value)}
-                    disabled={!isAdmin}
-                    placeholder="e.g. Plot 42-48, Industrial Estate, Board Bazar, Gazipur 1704, Bangladesh"
+                    disabled={!canEdit}
+                    placeholder={language === 'EN' ? 'Street, industrial area, city, country' : 'সড়ক, শিল্প এলাকা, শহর, দেশ'}
                     className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm font-medium text-slate-900 focus:bg-white focus:ring-2 focus:ring-blue-600 focus:outline-none transition-all disabled:opacity-70 resize-none"
                   />
                 </div>
 
                 <div>
                   <label className="block text-xs font-bold text-slate-700 uppercase mb-1 flex items-center space-x-1">
-                    <Phone className="w-3.5 h-3.5 text-slate-400" />
-                    <span>{language === 'EN' ? 'Official Phone' : 'টেলিফোন / মোবাইল'} *</span>
+                    <User className="w-3.5 h-3.5 text-slate-400" />
+                    <span>{language === 'EN' ? 'Contact Person' : 'যোগাযোগকারী ব্যক্তি'}</span>
                   </label>
                   <input
                     type="text"
-                    required
-                    value={formData.contactPhone}
+                    value={formData.contactPerson || ''}
+                    onChange={(e) => handleInputChange('contactPerson', e.target.value)}
+                    disabled={!canEdit}
+                    placeholder={language === 'EN' ? 'Primary contact name' : 'প্রধান যোগাযোগকারীর নাম'}
+                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm font-medium text-slate-900 focus:bg-white focus:ring-2 focus:ring-blue-600 focus:outline-none transition-all disabled:opacity-70"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 uppercase mb-1 flex items-center space-x-1">
+                    <Layers className="w-3.5 h-3.5 text-slate-400" />
+                    <span>{language === 'EN' ? 'Department' : 'বিভাগ'}</span>
+                  </label>
+                  <input
+                    type="text"
+                    value={formData.department || ''}
+                    onChange={(e) => handleInputChange('department', e.target.value)}
+                    disabled={!canEdit}
+                    placeholder={language === 'EN' ? 'e.g. Quality Assurance / Compliance' : 'বিভাগের নাম'}
+                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm font-medium text-slate-900 focus:bg-white focus:ring-2 focus:ring-blue-600 focus:outline-none transition-all disabled:opacity-70"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 uppercase mb-1 flex items-center space-x-1">
+                    <Phone className="w-3.5 h-3.5 text-slate-400" />
+                    <span>{language === 'EN' ? 'Contact Number' : 'টেলিফোন / মোবাইল'}</span>
+                  </label>
+                  <input
+                    type="text"
+                    value={formData.contactPhone || ''}
                     onChange={(e) => handleInputChange('contactPhone', e.target.value)}
-                    disabled={!isAdmin}
-                    placeholder="+880 2-9298412"
+                    disabled={!canEdit}
+                    placeholder="+880 1XXX-XXXXXX"
                     className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm font-medium text-slate-900 focus:bg-white focus:ring-2 focus:ring-blue-600 focus:outline-none transition-all disabled:opacity-70"
                   />
                 </div>
@@ -334,15 +389,14 @@ export const FactorySettingsView: React.FC<FactorySettingsViewProps> = ({
                 <div>
                   <label className="block text-xs font-bold text-slate-700 uppercase mb-1 flex items-center space-x-1">
                     <Mail className="w-3.5 h-3.5 text-slate-400" />
-                    <span>{language === 'EN' ? 'Compliance Email' : 'ইমেইল'} *</span>
+                    <span>{language === 'EN' ? 'Contact Email' : 'ইমেইল'}</span>
                   </label>
                   <input
                     type="email"
-                    required
-                    value={formData.contactEmail}
+                    value={formData.contactEmail || ''}
                     onChange={(e) => handleInputChange('contactEmail', e.target.value)}
-                    disabled={!isAdmin}
-                    placeholder="compliance@apexsweater.com"
+                    disabled={!canEdit}
+                    placeholder="contact@yourcompany.com"
                     className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm font-medium text-slate-900 focus:bg-white focus:ring-2 focus:ring-blue-600 focus:outline-none transition-all disabled:opacity-70"
                   />
                 </div>
@@ -353,41 +407,54 @@ export const FactorySettingsView: React.FC<FactorySettingsViewProps> = ({
                     <span>{language === 'EN' ? 'Official Website' : 'ওয়েবসাইট'}</span>
                   </label>
                   <input
-                    type="url"
+                    type="text"
                     value={formData.website || ''}
                     onChange={(e) => handleInputChange('website', e.target.value)}
-                    disabled={!isAdmin}
-                    placeholder="https://www.apexsweater-bd.com"
+                    disabled={!canEdit}
+                    placeholder="https://www.yourcompany.com"
                     className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm font-medium text-slate-900 focus:bg-white focus:ring-2 focus:ring-blue-600 focus:outline-none transition-all disabled:opacity-70"
                   />
                 </div>
 
                 <div>
                   <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-                    {language === 'EN' ? 'Head of Quality & Compliance' : 'মান ও কমপ্লায়েন্স প্রধান'} *
+                    {language === 'EN' ? 'Head of Quality & Compliance' : 'মান ও কমপ্লায়েন্স প্রধান'}
                   </label>
                   <input
                     type="text"
-                    required
-                    value={formData.headOfQMS}
+                    value={formData.headOfQMS || ''}
                     onChange={(e) => handleInputChange('headOfQMS', e.target.value)}
-                    disabled={!isAdmin}
-                    placeholder="Engr. Robiul Islam (Lead QMS Auditor)"
+                    disabled={!canEdit}
+                    placeholder={language === 'EN' ? 'Name & designation' : 'নাম ও পদবি'}
                     className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm font-medium text-slate-900 focus:bg-white focus:ring-2 focus:ring-blue-600 focus:outline-none transition-all disabled:opacity-70"
                   />
                 </div>
 
-                <div className="sm:col-span-2">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+                    {language === 'EN' ? 'General Manager' : 'জেনারেল ম্যানেজার'}
+                  </label>
+                  <input
+                    type="text"
+                    value={formData.generalManager || ''}
+                    onChange={(e) => handleInputChange('generalManager', e.target.value)}
+                    disabled={!canEdit}
+                    placeholder={language === 'EN' ? 'Name & designation' : 'নাম ও পদবি'}
+                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm font-medium text-slate-900 focus:bg-white focus:ring-2 focus:ring-blue-600 focus:outline-none transition-all disabled:opacity-70"
+                  />
+                </div>
+
+                <div>
                   <label className="block text-xs font-bold text-slate-700 uppercase mb-1 flex items-center space-x-1">
                     <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
-                    <span>{language === 'EN' ? 'Active Quality & Social Certifications' : 'সক্রিয় কোয়ালিটি ও সোশ্যাল সনদ'}</span>
+                    <span>{language === 'EN' ? 'Active Certifications' : 'সক্রিয় সনদপত্র'}</span>
                   </label>
                   <input
                     type="text"
                     value={formData.isoCertifications || ''}
                     onChange={(e) => handleInputChange('isoCertifications', e.target.value)}
-                    disabled={!isAdmin}
-                    placeholder="e.g. ISO 9001:2015, OEKO-TEX Standard 100, GOTS, WRAP Gold, Sedex SMETA"
+                    disabled={!canEdit}
+                    placeholder="e.g. ISO 9001:2015, OEKO-TEX, WRAP"
                     className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm font-medium text-slate-900 focus:bg-white focus:ring-2 focus:ring-blue-600 focus:outline-none transition-all disabled:opacity-70"
                   />
                 </div>
@@ -402,11 +469,10 @@ export const FactorySettingsView: React.FC<FactorySettingsViewProps> = ({
               <div className="flex items-center space-x-2 pb-3 border-b border-slate-100">
                 <ImageIcon className="w-5 h-5 text-blue-600" />
                 <h2 className="text-base font-bold text-slate-900">
-                  {language === 'EN' ? 'Factory Official Logo' : 'ফ্যাক্টরির অফিসিয়াল লোগো'}
+                  {language === 'EN' ? 'Factory Logo (Optional)' : 'ফ্যাক্টরি লোগো (ঐচ্ছিক)'}
                 </h2>
               </div>
 
-              {/* Logo Preview Frame */}
               <div className="p-4 bg-slate-900 rounded-2xl border border-slate-800 flex flex-col items-center justify-center min-h-[140px] text-center relative group">
                 {logoPreview ? (
                   <div className="flex flex-col items-center space-y-2">
@@ -415,9 +481,9 @@ export const FactorySettingsView: React.FC<FactorySettingsViewProps> = ({
                       alt="Factory Logo Preview"
                       className="max-h-20 max-w-full object-contain filter drop-shadow-md rounded"
                     />
-                    {logoFileStats.sizeKb && (
+                    {logoFileStats.sizeKb !== undefined && (
                       <span className="text-[10px] text-slate-400 font-mono">
-                        {logoFileStats.sizeKb} KB • {logoFileStats.dimensions?.width}x{logoFileStats.dimensions?.height}px
+                        {logoFileStats.sizeKb} KB {logoFileStats.dimensions ? `• ${logoFileStats.dimensions.width}x${logoFileStats.dimensions.height}px` : ''}
                       </span>
                     )}
                   </div>
@@ -436,8 +502,7 @@ export const FactorySettingsView: React.FC<FactorySettingsViewProps> = ({
                 </div>
               )}
 
-              {/* Upload Controls */}
-              {isAdmin && (
+              {canEdit && (
                 <div className="space-y-2">
                   <input
                     ref={fileInputRef}
@@ -452,29 +517,19 @@ export const FactorySettingsView: React.FC<FactorySettingsViewProps> = ({
                     className="w-full py-2.5 px-4 bg-blue-600 hover:bg-blue-700 active:scale-95 text-white text-xs font-bold rounded-xl shadow-xs flex items-center justify-center space-x-2 transition-all min-h-[44px]"
                   >
                     <Upload className="w-4 h-4" />
-                    <span>{language === 'EN' ? 'Upload New Logo' : 'নতুন লোগো আপলোড'}</span>
+                    <span>{language === 'EN' ? 'Upload Factory Logo' : 'লোগো আপলোড করুন'}</span>
                   </button>
 
-                  <div className="flex items-center space-x-2 pt-1">
-                    <button
-                      type="button"
-                      onClick={handleResetToDefaultLogo}
-                      className="flex-1 py-2 px-3 bg-slate-100 hover:bg-slate-200 active:scale-95 text-slate-700 text-xs font-semibold rounded-xl flex items-center justify-center space-x-1.5 transition-all min-h-[40px]"
-                      title="Reset to default Apex Sweater logo"
-                    >
-                      <RotateCcw className="w-3.5 h-3.5 text-slate-500" />
-                      <span>{language === 'EN' ? 'Default Logo' : 'ডিফল্ট লোগো'}</span>
-                    </button>
-
+                  {logoPreview && (
                     <button
                       type="button"
                       onClick={handleRemoveLogo}
-                      className="py-2 px-3 bg-red-50 hover:bg-red-100 text-red-600 text-xs font-semibold rounded-xl flex items-center justify-center space-x-1 transition-all min-h-[40px]"
-                      title="Clear logo"
+                      className="w-full py-2 px-3 bg-red-50 hover:bg-red-100 text-red-600 text-xs font-semibold rounded-xl flex items-center justify-center space-x-1.5 transition-all min-h-[40px]"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
+                      <span>{language === 'EN' ? 'Remove Logo' : 'লোগো সরান'}</span>
                     </button>
-                  </div>
+                  )}
 
                   <p className="text-[11px] text-slate-500 leading-tight pt-1">
                     Supported: <strong>PNG, JPG, SVG, WebP</strong>. Maximum file size: <strong>5MB</strong>.
@@ -490,21 +545,25 @@ export const FactorySettingsView: React.FC<FactorySettingsViewProps> = ({
                   <Sparkles className="w-3.5 h-3.5 text-amber-500" />
                   <span>{language === 'EN' ? 'Report Header Preview' : 'রিপোর্ট হেডার প্রিভিউ'}</span>
                 </span>
-                <span className="text-[10px] text-slate-400 font-mono">Live Sync</span>
+                <span className="text-[10px] text-slate-400 font-mono">Live</span>
               </div>
 
-              {/* Miniature simulated document header */}
               <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-200 text-slate-800 space-y-2">
                 <div className="flex items-start justify-between gap-2 border-b border-slate-300 pb-2">
                   <div className="min-w-0">
                     <div className="font-extrabold text-xs text-slate-900 truncate">
-                      {formData.factoryName || 'Factory Legal Name'}
+                      {formData.factoryName || (language === 'EN' ? 'Your Factory Name' : 'আপনার ফ্যাক্টরির নাম')}
                     </div>
+                    {formData.companyName && (
+                      <div className="text-[10px] text-slate-600 font-semibold truncate">
+                        {formData.companyName}
+                      </div>
+                    )}
                     <div className="text-[10px] text-slate-500 truncate">
-                      {formData.factoryAddress || 'Factory Address'}
+                      {formData.factoryAddress || (language === 'EN' ? 'Factory Address' : 'কারখানার ঠিকানা')}
                     </div>
-                    <div className="text-[9px] text-slate-400 font-mono mt-0.5">
-                      Reg: {formData.registrationNumber || 'N/A'} • {formData.isoCertifications?.split(',')[0] || 'ISO 9001:2015'}
+                    <div className="text-[9px] text-slate-400 font-mono mt-0.5 truncate">
+                      {formData.department ? `${formData.department} • ` : ''}{formData.isoCertifications?.split(',')[0] || 'ISO 9001:2015'}
                     </div>
                   </div>
                   {logoPreview && (
@@ -517,90 +576,49 @@ export const FactorySettingsView: React.FC<FactorySettingsViewProps> = ({
                 </div>
 
                 <div className="flex items-center justify-between text-[9px] text-slate-500 font-mono">
-                  <span>Contact: {formData.contactPhone}</span>
-                  <span className="font-bold text-blue-600">QMS Verified</span>
+                  <span className="truncate">{formData.contactPhone || formData.contactEmail || 'Contact Info'}</span>
+                  <span className="font-bold text-blue-600 shrink-0 ml-2">{APP_NAME}</span>
                 </div>
               </div>
             </div>
 
-            {/* Card 5: System Security & Evaluation Demo Mode */}
-            <div className="bg-white rounded-2xl p-5 border border-slate-200 shadow-sm space-y-3">
-              <div className="flex items-center justify-between pb-2 border-b border-slate-100">
-                <span className="text-xs font-bold text-slate-800 uppercase tracking-wider flex items-center space-x-1.5">
-                  <KeyRound className="w-3.5 h-3.5 text-blue-600" />
-                  <span>{language === 'EN' ? 'System Access & Demo Mode' : 'সিস্টেম এক্সেস ও ডেমো মোড'}</span>
-                </span>
-                <span
-                  className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                    isDemoMode
-                      ? 'bg-amber-100 text-amber-800 border border-amber-200'
-                      : 'bg-emerald-100 text-emerald-800 border border-emerald-200'
-                  }`}
-                >
-                  {isDemoMode ? 'Evaluation Active' : 'Production Enforced'}
+            {/* Card 5: Data Separation Assurance */}
+            <div className="bg-white rounded-2xl p-5 border border-slate-200 shadow-sm space-y-2.5">
+              <div className="flex items-center space-x-2 pb-2 border-b border-slate-100">
+                <ShieldCheck className="w-4 h-4 text-emerald-600" />
+                <span className="text-xs font-bold text-slate-800 uppercase tracking-wider">
+                  {language === 'EN' ? 'Private Factory Data' : 'ব্যক্তিগত ফ্যাক্টরি ডাটা'}
                 </span>
               </div>
-
               <p className="text-xs text-slate-600 leading-relaxed">
                 {language === 'EN'
-                  ? 'Demo Mode enables the credential selector on the login portal for authorized evaluation of Admin (admin), QMS Manager (qms.manager), Auditor (auditor), and Viewer (viewer) roles. Disable this in production to prevent demo credentials from being loaded.'
-                  : 'ডেমো মোড চালু থাকলে লগইন স্ক্রিনে মূল অ্যাকাউন্টগুলোর এক্সেস প্যানেল প্রদর্শিত হয়। প্রোডাকশনে এটি বন্ধ রাখুন।'}
+                  ? 'Your factory profile, audits, Excel exports, and PDF reports are isolated to your account and never shared with other registered users.'
+                  : 'আপনার ফ্যাক্টরি প্রোফাইল, অডিট ও রিপোর্ট শুধুমাত্র আপনার অ্যাকাউন্টের জন্য সংরক্ষিত এবং অন্য ব্যবহারকারীদের থেকে সম্পূর্ণ আলাদা।'}
               </p>
-
-              <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 flex items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="text-xs font-bold text-slate-800">
-                    {language === 'EN' ? 'Login Credential Selector' : 'লগইন ক্রেডেনশিয়াল বার'}
-                  </div>
-                  <div className="text-[10px] text-slate-500">
-                    {isDemoMode
-                      ? 'Active: Auto-fills login credentials for testing'
-                      : 'Strict Security: Hidden from ordinary users in production'}
-                  </div>
-                </div>
-
-                {isAdmin && (
-                  <button
-                    type="button"
-                    disabled={isTogglingDemo}
-                    onClick={handleToggleDemo}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center space-x-1.5 shrink-0 min-h-[36px] ${
-                      isDemoMode
-                        ? 'bg-amber-600 hover:bg-amber-700 active:scale-95 text-white'
-                        : 'bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white'
-                    }`}
-                  >
-                    {isDemoMode ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
-                    <span>
-                      {isTogglingDemo
-                        ? 'Updating...'
-                        : isDemoMode
-                        ? 'Disable Demo Mode'
-                        : 'Enable Demo Mode'}
-                    </span>
-                  </button>
-                )}
-              </div>
             </div>
           </div>
         </div>
 
         {/* Action Save Bar */}
-        {isAdmin && (
+        {canEdit && (
           <div className="sticky bottom-16 sm:bottom-4 bg-white/95 backdrop-blur-md p-4 rounded-2xl border border-slate-200 shadow-xl flex flex-col sm:flex-row items-center justify-between gap-3">
             <div className="flex items-center space-x-2 text-xs text-slate-600">
               <Info className="w-4 h-4 text-blue-600 shrink-0" />
               <span>
                 {language === 'EN'
-                  ? 'Saving applies changes immediately across active audits, exports, and headers.'
-                  : 'সংরক্ষণ করলে তাৎক্ষণিকভাবে সমগ্র সিস্টেমে তথ্য আপডেট হবে।'}
+                  ? 'Saving updates your dashboard, audits, Excel exports, and PDF reports immediately.'
+                  : 'সংরক্ষণ করলে আপনার ড্যাশবোর্ড ও সকল রিপোর্টে তাৎক্ষণিকভাবে তথ্য আপডেট হবে।'}
               </span>
             </div>
 
             <div className="flex items-center space-x-3 w-full sm:w-auto">
               <button
                 type="button"
-                onClick={() => setFormData({ ...settings })}
+                onClick={() => {
+                  setFormData({ ...settings });
+                  setLogoPreview(settings.factoryLogo || '');
+                  setSaveStatus('idle');
+                }}
                 className="flex-1 sm:flex-none px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl transition-all min-h-[44px]"
               >
                 {language === 'EN' ? 'Discard Changes' : 'বাতিল'}
@@ -612,7 +630,15 @@ export const FactorySettingsView: React.FC<FactorySettingsViewProps> = ({
                 className="flex-1 sm:flex-none px-6 py-2.5 bg-blue-600 hover:bg-blue-700 active:scale-95 disabled:opacity-50 text-white text-xs font-bold rounded-xl shadow-md flex items-center justify-center space-x-2 transition-all min-h-[44px]"
               >
                 <Save className="w-4 h-4" />
-                <span>{isSaving ? (language === 'EN' ? 'Saving...' : 'সংরক্ষণ হচ্ছে...') : (language === 'EN' ? 'Save Branding Settings' : 'ব্র্যান্ডিং সংরক্ষণ করুন')}</span>
+                <span>
+                  {isSaving
+                    ? language === 'EN'
+                      ? 'Saving...'
+                      : 'সংরক্ষণ হচ্ছে...'
+                    : language === 'EN'
+                    ? 'Save Factory Profile'
+                    : 'প্রোফাইল সংরক্ষণ করুন'}
+                </span>
               </button>
             </div>
           </div>
@@ -621,3 +647,4 @@ export const FactorySettingsView: React.FC<FactorySettingsViewProps> = ({
     </div>
   );
 };
+

@@ -24,6 +24,7 @@ import {
   AuditRecord, 
   AuditSection, 
   ChecklistItem, 
+  FactorySettings,
   UserRole, 
   ReportVersion 
 } from '../types/audit';
@@ -36,6 +37,8 @@ import {
   getStandardAuditFilename,
   calculateOverdueDays
 } from '../services/excelExport';
+import { exportAuditToPdf } from '../services/pdfExport';
+import { buildSignOffEntries } from '../services/reportData';
 
 interface ExcelReportCenterViewProps {
   audit: AuditRecord;
@@ -46,7 +49,10 @@ interface ExcelReportCenterViewProps {
   userRole: UserRole;
   language: 'EN' | 'BN';
   onOpenPrintReport: () => void;
+  factorySettings?: FactorySettings;
 }
+
+type ExportKind = 'all' | 'pdf' | 'scorecard' | 'findings' | 'capa' | null;
 
 export const ExcelReportCenterView: React.FC<ExcelReportCenterViewProps> = ({
   audit,
@@ -57,15 +63,22 @@ export const ExcelReportCenterView: React.FC<ExcelReportCenterViewProps> = ({
   userRole,
   language,
   onOpenPrintReport,
+  factorySettings,
 }) => {
   const [activePreviewTab, setActivePreviewTab] = useState<number>(1);
-  const [isGenerating, setIsGenerating] = useState<boolean>(false);
-  const [lastDownloadFilename, setLastDownloadFilename] = useState<string>('');
+  const [busyExport, setBusyExport] = useState<ExportKind>(null);
+  const [notice, setNotice] = useState<{
+    type: 'success' | 'error';
+    message: string;
+    detail?: string;
+  } | null>(null);
   const [approvalNotes, setApprovalNotes] = useState<string>('');
   const [isApprovalModalOpen, setIsApprovalModalOpen] = useState<boolean>(false);
 
+  const isGenerating = busyExport !== null;
   const standardFilename = getStandardAuditFilename(audit);
   const todayStr = new Date().toISOString().slice(0, 10);
+  const signOffEntries = buildSignOffEntries(audit, factorySettings);
 
   // Initialize or get versions list
   const versions: ReportVersion[] = audit.reportVersions && audit.reportVersions.length > 0
@@ -88,16 +101,25 @@ export const ExcelReportCenterView: React.FC<ExcelReportCenterViewProps> = ({
       ];
 
   // Handler: Generate / Regenerate Excel Report & Record in Version Control
-  const handleGenerateAndDownload = (downloadImmediately: boolean = true) => {
-    setIsGenerating(true);
+  const handleGenerateAndDownload = async (downloadImmediately: boolean = true) => {
+    setBusyExport('all');
+    setNotice(null);
 
-    setTimeout(() => {
-      let dlName = '';
+    try {
+      let dlName = standardFilename;
       if (downloadImmediately) {
-        dlName = exportAuditToExcel(audit, sections, checklistItems, scoreSummary);
-        setLastDownloadFilename(dlName);
-      } else {
-        dlName = standardFilename;
+        dlName = await exportAuditToExcel(
+          audit,
+          sections,
+          checklistItems,
+          scoreSummary,
+          factorySettings
+        );
+        setNotice({
+          type: 'success',
+          message: `Generated and downloaded: ${dlName}`,
+          detail: 'Formatted Microsoft Excel workbook (.xlsx)',
+        });
       }
 
       // Record new version in audit history
@@ -122,29 +144,96 @@ export const ExcelReportCenterView: React.FC<ExcelReportCenterViewProps> = ({
         reportVersions: [newVersion, ...(prev.reportVersions || versions)],
         updatedAt: new Date().toISOString(),
       }));
+    } catch (err) {
+      setNotice({
+        type: 'error',
+        message: 'Could not generate Excel report. Please try again.',
+        detail: err instanceof Error ? err.message : undefined,
+      });
+    } finally {
+      setBusyExport(null);
+    }
+  };
 
-      setIsGenerating(false);
-    }, 400);
+  // Handler: Generate & Download Official PDF Report
+  const handleDownloadPdf = async () => {
+    setBusyExport('pdf');
+    setNotice(null);
+    try {
+      const dlName = await exportAuditToPdf(
+        audit,
+        sections,
+        checklistItems,
+        scoreSummary,
+        factorySettings
+      );
+      setNotice({
+        type: 'success',
+        message: `Generated and downloaded: ${dlName}`,
+        detail: 'Official print-ready PDF report (.pdf)',
+      });
+    } catch (err) {
+      setNotice({
+        type: 'error',
+        message: 'Could not generate PDF report. Please try again.',
+        detail: err instanceof Error ? err.message : undefined,
+      });
+    } finally {
+      setBusyExport(null);
+    }
+  };
+
+  // Handler: Modular single-sheet Excel exports
+  const handleModularExport = async (
+    kind: 'scorecard' | 'findings' | 'capa',
+    runner: () => Promise<string>,
+    label: string
+  ) => {
+    setBusyExport(kind);
+    setNotice(null);
+    try {
+      const dlName = await runner();
+      setNotice({
+        type: 'success',
+        message: `Downloaded ${label}: ${dlName}`,
+        detail: 'Formatted Excel worksheet (.xlsx)',
+      });
+    } catch (err) {
+      setNotice({
+        type: 'error',
+        message: `Could not export ${label}. Please try again.`,
+        detail: err instanceof Error ? err.message : undefined,
+      });
+    } finally {
+      setBusyExport(null);
+    }
   };
 
   // Handler: Approve and Finalize Audit
   const handleApproveAudit = () => {
-    if (userRole !== 'QMS Manager' && userRole !== 'Super Administrator') {
-      alert('Permission Denied: Only QMS Managers or Super Administrators have authority to formally approve and publish audit reports.');
+    if (userRole !== 'Manager' && userRole !== 'Super Admin') {
+      setIsApprovalModalOpen(false);
+      setNotice({
+        type: 'error',
+        message: 'Permission denied: Only Managers or the Super Admin can approve and publish audit reports.',
+      });
       return;
     }
 
     setAudit((prev) => ({
       ...prev,
       status: 'Approved & Published',
-      approvedBy: 'Nazrul Hassan (QMS Manager)',
+      approvedBy: factorySettings?.headOfQMS || factorySettings?.contactPerson || 'Manager',
       approvalDate: todayStr,
       generalRemarks: approvalNotes || prev.generalRemarks,
       updatedAt: new Date().toISOString(),
     }));
 
     setIsApprovalModalOpen(false);
-    alert('Audit report successfully Approved & Published! You can now download the finalized executive sign-off report.');
+    setNotice({
+      type: 'success',
+      message: 'Audit report Approved & Published. You can now download the finalized Excel or PDF sign-off report.',
+    });
   };
 
   // Pre-filtered Non-Compliance Items
@@ -193,11 +282,29 @@ export const ExcelReportCenterView: React.FC<ExcelReportCenterViewProps> = ({
             )}
 
             <button
+              onClick={handleDownloadPdf}
+              disabled={isGenerating}
+              className="px-4 py-3 bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white rounded-xl text-xs sm:text-sm font-bold shadow-md transition-all flex items-center justify-center space-x-2 min-h-[48px] active:scale-95"
+            >
+              {busyExport === 'pdf' ? (
+                <>
+                  <RefreshCw className="w-4 h-4 animate-spin" />
+                  <span>Building PDF...</span>
+                </>
+              ) : (
+                <>
+                  <FileText className="w-4 h-4" />
+                  <span>Download Official PDF</span>
+                </>
+              )}
+            </button>
+
+            <button
               onClick={() => handleGenerateAndDownload(true)}
               disabled={isGenerating}
-              className="px-5 py-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs sm:text-sm font-bold shadow-md transition-all flex items-center justify-center space-x-2 min-h-[48px] active:scale-95"
+              className="px-5 py-3 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white rounded-xl text-xs sm:text-sm font-bold shadow-md transition-all flex items-center justify-center space-x-2 min-h-[48px] active:scale-95"
             >
-              {isGenerating ? (
+              {busyExport === 'all' ? (
                 <>
                   <RefreshCw className="w-4 h-4 animate-spin" />
                   <span>Compiling Worksheets...</span>
@@ -205,25 +312,39 @@ export const ExcelReportCenterView: React.FC<ExcelReportCenterViewProps> = ({
               ) : (
                 <>
                   <Download className="w-4 h-4" />
-                  <span>Download Complete Excel Report (9 Sheets)</span>
+                  <span>Download Excel Report (9 Sheets)</span>
                 </>
               )}
             </button>
           </div>
         </div>
 
-        {/* Confirmation alert when download succeeds */}
-        {lastDownloadFilename && (
-          <div className="mt-4 p-3 bg-emerald-50 border border-emerald-300 rounded-lg text-xs text-emerald-900 flex items-center justify-between">
+        {/* Inline confirmation or error banner */}
+        {notice && (
+          <div
+            className={`mt-4 p-3 rounded-lg text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2 border ${
+              notice.type === 'success'
+                ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                : 'bg-red-50 border-red-300 text-red-900'
+            }`}
+          >
             <span className="flex items-center space-x-2">
-              <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-              <span>
-                Generated and downloaded: <strong>{lastDownloadFilename}</strong>
+              {notice.type === 'success' ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+              ) : (
+                <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+              )}
+              <span className="break-all font-medium">{notice.message}</span>
+            </span>
+            {notice.detail && (
+              <span
+                className={`text-[11px] font-mono shrink-0 ${
+                  notice.type === 'success' ? 'text-emerald-700' : 'text-red-700'
+                }`}
+              >
+                {notice.detail}
               </span>
-            </span>
-            <span className="text-[11px] font-mono text-emerald-700">
-              Valid Microsoft Excel format (.xlsx)
-            </span>
+            )}
           </div>
         )}
       </div>
@@ -245,10 +366,11 @@ export const ExcelReportCenterView: React.FC<ExcelReportCenterViewProps> = ({
           </div>
           <button
             onClick={() => handleGenerateAndDownload(true)}
-            className="mt-4 w-full py-2 px-3 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 rounded-xl text-xs font-bold border border-emerald-200 transition-colors flex items-center justify-center space-x-1.5 min-h-[40px] active:scale-95"
+            disabled={isGenerating}
+            className="mt-4 w-full py-2 px-3 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-60 text-emerald-800 rounded-xl text-xs font-bold border border-emerald-200 transition-colors flex items-center justify-center space-x-1.5 min-h-[40px] active:scale-95"
           >
-            <Download className="w-3.5 h-3.5" />
-            <span>Download All 9 Sheets</span>
+            {busyExport === 'all' ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+            <span>{busyExport === 'all' ? 'Generating...' : 'Download All 9 Sheets'}</span>
           </button>
         </div>
 
@@ -266,11 +388,18 @@ export const ExcelReportCenterView: React.FC<ExcelReportCenterViewProps> = ({
             </p>
           </div>
           <button
-            onClick={() => exportScorecardOnly(audit, sections, checklistItems, scoreSummary)}
-            className="mt-4 w-full py-2 px-3 bg-blue-50 hover:bg-blue-100 text-blue-800 rounded-xl text-xs font-bold border border-blue-200 transition-colors flex items-center justify-center space-x-1.5 min-h-[40px] active:scale-95"
+            onClick={() =>
+              handleModularExport(
+                'scorecard',
+                () => exportScorecardOnly(audit, sections, checklistItems, scoreSummary, factorySettings),
+                'Section Scorecard'
+              )
+            }
+            disabled={isGenerating}
+            className="mt-4 w-full py-2 px-3 bg-blue-50 hover:bg-blue-100 disabled:opacity-60 text-blue-800 rounded-xl text-xs font-bold border border-blue-200 transition-colors flex items-center justify-center space-x-1.5 min-h-[40px] active:scale-95"
           >
-            <Download className="w-3.5 h-3.5" />
-            <span>Export Scorecard</span>
+            {busyExport === 'scorecard' ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+            <span>{busyExport === 'scorecard' ? 'Exporting...' : 'Export Scorecard'}</span>
           </button>
         </div>
 
@@ -288,11 +417,18 @@ export const ExcelReportCenterView: React.FC<ExcelReportCenterViewProps> = ({
             </p>
           </div>
           <button
-            onClick={() => exportFindingsOnly(audit, sections, checklistItems, scoreSummary)}
-            className="mt-4 w-full py-2 px-3 bg-red-50 hover:bg-red-100 text-red-800 rounded-xl text-xs font-bold border border-red-200 transition-colors flex items-center justify-center space-x-1.5 min-h-[40px] active:scale-95"
+            onClick={() =>
+              handleModularExport(
+                'findings',
+                () => exportFindingsOnly(audit, sections, checklistItems, scoreSummary, factorySettings),
+                'Findings Register'
+              )
+            }
+            disabled={isGenerating}
+            className="mt-4 w-full py-2 px-3 bg-red-50 hover:bg-red-100 disabled:opacity-60 text-red-800 rounded-xl text-xs font-bold border border-red-200 transition-colors flex items-center justify-center space-x-1.5 min-h-[40px] active:scale-95"
           >
-            <Download className="w-3.5 h-3.5" />
-            <span>Export Findings Register</span>
+            {busyExport === 'findings' ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+            <span>{busyExport === 'findings' ? 'Exporting...' : 'Export Findings Register'}</span>
           </button>
         </div>
 
@@ -310,11 +446,18 @@ export const ExcelReportCenterView: React.FC<ExcelReportCenterViewProps> = ({
             </p>
           </div>
           <button
-            onClick={() => exportCapaTrackerOnly(audit, sections, checklistItems, scoreSummary)}
-            className="mt-4 w-full py-2 px-3 bg-amber-50 hover:bg-amber-100 text-amber-800 rounded-xl text-xs font-bold border border-amber-200 transition-colors flex items-center justify-center space-x-1.5 min-h-[40px] active:scale-95"
+            onClick={() =>
+              handleModularExport(
+                'capa',
+                () => exportCapaTrackerOnly(audit, sections, checklistItems, scoreSummary, factorySettings),
+                'CAPA Tracker'
+              )
+            }
+            disabled={isGenerating}
+            className="mt-4 w-full py-2 px-3 bg-amber-50 hover:bg-amber-100 disabled:opacity-60 text-amber-800 rounded-xl text-xs font-bold border border-amber-200 transition-colors flex items-center justify-center space-x-1.5 min-h-[40px] active:scale-95"
           >
-            <Download className="w-3.5 h-3.5" />
-            <span>Export CAPA Tracker</span>
+            {busyExport === 'capa' ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+            <span>{busyExport === 'capa' ? 'Exporting...' : 'Export CAPA Tracker'}</span>
           </button>
         </div>
       </div>
@@ -332,8 +475,16 @@ export const ExcelReportCenterView: React.FC<ExcelReportCenterViewProps> = ({
 
           <div className="flex items-center space-x-2">
             <button
+              onClick={handleDownloadPdf}
+              disabled={isGenerating}
+              className="px-3 py-1.5 text-xs font-semibold rounded bg-blue-700 text-white hover:bg-blue-800 disabled:opacity-60 flex items-center space-x-1"
+            >
+              {busyExport === 'pdf' ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <FileText className="w-3.5 h-3.5" />}
+              <span>Download PDF</span>
+            </button>
+            <button
               onClick={onOpenPrintReport}
-              className="px-3 py-1 text-xs font-semibold rounded bg-white border border-slate-300 text-slate-700 hover:bg-slate-50 flex items-center space-x-1"
+              className="px-3 py-1.5 text-xs font-semibold rounded bg-white border border-slate-300 text-slate-700 hover:bg-slate-50 flex items-center space-x-1"
             >
               <Printer className="w-3.5 h-3.5 text-slate-500" />
               <span>Print Preview</span>
@@ -746,33 +897,17 @@ export const ExcelReportCenterView: React.FC<ExcelReportCenterViewProps> = ({
                 </p>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-6 text-center text-xs">
-                <div className="p-4 bg-white rounded-lg border border-slate-200">
-                  <div className="font-bold text-slate-900 text-sm">{audit.leadAuditor}</div>
-                  <div className="text-slate-500">Lead QMS Auditor</div>
-                  <div className="text-[10px] text-emerald-600 font-bold mt-1">Submitted: {audit.auditDate}</div>
-                  <div className="mt-3 text-[11px] font-mono text-slate-400 border-t pt-2">[ Digitally Signed ]</div>
-                </div>
-
-                <div className="p-4 bg-white rounded-lg border border-slate-200">
-                  <div className="font-bold text-slate-900 text-sm">{audit.approvedBy || 'Nazrul Hassan'}</div>
-                  <div className="text-slate-500">Quality Assurance Manager</div>
-                  <div className="text-[10px] text-emerald-600 font-bold mt-1">
-                    {audit.status === 'Approved & Published' ? 'Approved & Signed' : 'Under QMS Review'}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 text-center text-xs">
+                {signOffEntries.map((entry) => (
+                  <div key={entry.role} className="p-4 bg-white rounded-lg border border-slate-200">
+                    <div className="font-bold text-slate-900 text-sm">{entry.officialName}</div>
+                    <div className="text-slate-500">{entry.role}</div>
+                    <div className="text-[10px] text-emerald-700 font-bold mt-1">{entry.approvalStatus}</div>
+                    <div className="mt-3 text-[11px] font-mono text-slate-400 border-t pt-2">
+                      {entry.signatureText}
+                    </div>
                   </div>
-                  <div className="mt-3 text-[11px] font-mono text-slate-400 border-t pt-2">
-                    {audit.status === 'Approved & Published' ? '[ Signed & Verified ]' : '[ Pending Approval ]'}
-                  </div>
-                </div>
-
-                <div className="p-4 bg-white rounded-lg border border-slate-200">
-                  <div className="font-bold text-slate-900 text-sm">Engr. M. A. Rahman</div>
-                  <div className="text-slate-500">Factory General Manager</div>
-                  <div className="text-[10px] text-slate-400 mt-1">Executive Compliance Sign-Off</div>
-                  <div className="mt-3 text-[11px] font-mono text-slate-400 border-t pt-2">
-                    {audit.status === 'Approved & Published' ? '[ Executive Counter-Sign ]' : '[ Pending Approval ]'}
-                  </div>
-                </div>
+                ))}
               </div>
             </div>
           )}

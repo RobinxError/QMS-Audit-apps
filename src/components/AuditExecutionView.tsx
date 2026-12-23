@@ -36,6 +36,7 @@ import {
   UserRole 
 } from '../types/audit';
 import { ScoreSummary } from '../services/scoringEngine';
+import { checkProhibitedTerms, ValidationResult } from '../services/validationService';
 
 interface AuditExecutionViewProps {
   audit: AuditRecord;
@@ -69,6 +70,7 @@ export const AuditExecutionView: React.FC<AuditExecutionViewProps> = ({
   const [justificationText, setJustificationText] = useState<string>('');
   const [expandedCriteriaItems, setExpandedCriteriaItems] = useState<Record<string, boolean>>({});
   const [isSectionPickerOpen, setIsSectionPickerOpen] = useState<boolean>(false);
+  const [validationErrors, setValidationErrors] = useState<Record<string, ValidationResult>>({});
 
   // Active section data & mobile navigation helpers
   const currentSectionIndex = sections.findIndex((s) => s.id === activeSectionId);
@@ -136,7 +138,7 @@ export const AuditExecutionView: React.FC<AuditExecutionViewProps> = ({
     }));
   };
 
-  const isViewer = userRole === 'Viewer' || userRole === 'Management Viewer';
+  const isViewer = userRole === 'Top Management';
 
   // Handler for updating audit result
   const handleSetResult = (item: ChecklistItem, result: AuditResult) => {
@@ -221,6 +223,15 @@ export const AuditExecutionView: React.FC<AuditExecutionViewProps> = ({
     value: any
   ) => {
     if (isViewer) return;
+
+    // Validate for prohibited terms if it's a text field
+    if (field === 'findingDescription' || field === 'auditorRemarks') {
+      const result = checkProhibitedTerms(value);
+      setValidationErrors(prev => ({
+        ...prev,
+        [`${itemId}-${field}`]: result
+      }));
+    }
     setAudit((prev) => {
       const currentFinding = prev.findings[itemId] || {
         itemId,
@@ -809,8 +820,22 @@ export const AuditExecutionView: React.FC<AuditExecutionViewProps> = ({
                           onChange={(e) =>
                             handleUpdateFindingField(item.id, 'findingDescription', e.target.value)
                           }
-                          className="w-full p-2.5 border border-slate-300 rounded-xl focus:ring-2 focus:ring-blue-500 focus:outline-none bg-white text-xs"
+                          className={`w-full p-2.5 border rounded-xl focus:ring-2 focus:ring-blue-500 focus:outline-none bg-white text-xs ${
+                            validationErrors[`${item.id}-findingDescription`]?.hasProhibitedTerms 
+                              ? 'border-red-400 ring-1 ring-red-200' 
+                              : 'border-slate-300'
+                          }`}
                         />
+                        {validationErrors[`${item.id}-findingDescription`]?.hasProhibitedTerms && (
+                          <div className="mt-1 flex items-start space-x-1.5 text-[10px] text-red-600 bg-red-50 p-1.5 rounded-lg border border-red-100">
+                            <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5" />
+                            <div>
+                              <span className="font-bold">Restricted Terms:</span>{' '}
+                              {validationErrors[`${item.id}-findingDescription`].detectedTerms.map(t => t.term).join(', ')}
+                              <p className="mt-0.5 opacity-80 italic">Please use professional audit terminology and avoid vague AI-style phrases.</p>
+                            </div>
+                          </div>
+                        )}
                       </div>
 
                       <div>
@@ -824,8 +849,22 @@ export const AuditExecutionView: React.FC<AuditExecutionViewProps> = ({
                           onChange={(e) =>
                             handleUpdateFindingField(item.id, 'auditorRemarks', e.target.value)
                           }
-                          className="w-full p-2.5 border border-slate-300 rounded-xl focus:ring-2 focus:ring-blue-500 focus:outline-none bg-white text-xs"
+                          className={`w-full p-2.5 border rounded-xl focus:ring-2 focus:ring-blue-500 focus:outline-none bg-white text-xs ${
+                            validationErrors[`${item.id}-auditorRemarks`]?.hasProhibitedTerms 
+                              ? 'border-red-400 ring-1 ring-red-200' 
+                              : 'border-slate-300'
+                          }`}
                         />
+                        {validationErrors[`${item.id}-auditorRemarks`]?.hasProhibitedTerms && (
+                          <div className="mt-1 flex items-start space-x-1.5 text-[10px] text-red-600 bg-red-50 p-1.5 rounded-lg border border-red-100">
+                            <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5" />
+                            <div>
+                              <span className="font-bold">Restricted Terms:</span>{' '}
+                              {validationErrors[`${item.id}-auditorRemarks`].detectedTerms.map(t => t.term).join(', ')}
+                              <p className="mt-0.5 opacity-80 italic">Please avoid vague jargon or AI filler phrases.</p>
+                            </div>
+                          </div>
+                        )}
                       </div>
                     </div>
                   )}
@@ -953,7 +992,7 @@ export const AuditExecutionView: React.FC<AuditExecutionViewProps> = ({
             <div className="w-12 h-1.5 bg-slate-300 rounded-full mx-auto" />
             <div className="flex items-center justify-between pb-2 border-b border-slate-100">
               <h3 className="font-bold text-base text-slate-900">
-                Select Sweater Factory Section (19)
+                Select Audit Section ({sections.length})
               </h3>
               <button
                 onClick={() => setIsSectionPickerOpen(false)}

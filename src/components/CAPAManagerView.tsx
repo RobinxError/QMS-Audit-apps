@@ -145,8 +145,8 @@ export const CAPAManagerView: React.FC<CAPAManagerViewProps> = ({
     if (!finding) return;
 
     if (nextStatus === 'Verified & Closed') {
-      if (userRole !== 'QMS Manager' && userRole !== 'Super Administrator') {
-        alert('Permission Denied: Only QMS Managers or Super Administrators can verify and close CAPA findings.');
+      if (userRole !== 'Manager' && userRole !== 'Super Admin') {
+        alert('Permission Denied: Only Managers or the Super Admin can verify and close CAPA findings.');
         return;
       }
       if (!finding.correctiveAction || !finding.preventiveAction) {
@@ -584,16 +584,16 @@ export const CAPAManagerView: React.FC<CAPAManagerViewProps> = ({
                           )}
                         </div>
                         <p className="text-[11px] text-slate-500 mt-0.5">
-                          Findings cannot be closed by assignees alone. Authorized QMS Manager review with objective evidence is required.
+                          Findings cannot be closed by assignees alone. Authorized Manager review with objective evidence is required.
                         </p>
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2 shrink-0 w-full sm:w-auto">
                         {/* Role-based action controls */}
-                        {userRole === 'Viewer' || userRole === 'Management Viewer' ? (
+                        {userRole === 'Top Management' ? (
                           <div className="p-2.5 rounded-lg bg-slate-100 text-slate-600 text-xs font-semibold flex items-center space-x-1.5 border border-slate-200">
                             <Lock className="w-3.5 h-3.5 text-slate-500" />
-                            <span>Viewer Role: Read-only observation</span>
+                            <span>Top Management: Read-only oversight</span>
                           </div>
                         ) : (
                           <>
@@ -617,7 +617,7 @@ export const CAPAManagerView: React.FC<CAPAManagerViewProps> = ({
                             )}
 
                             {finding.capaStatus !== 'Verified & Closed' ? (
-                              (userRole === 'Admin' || userRole === 'Super Administrator' || userRole === 'QMS Manager') ? (
+                              (userRole === 'Super Admin' || userRole === 'Manager') ? (
                                 <button
                                   onClick={() => handleTransitionStatus(item.id, 'Verified & Closed')}
                                   className="w-full sm:w-auto px-4 py-2.5 rounded-lg bg-emerald-600 text-white font-black hover:bg-emerald-700 shadow-sm flex items-center justify-center space-x-1.5 min-h-[44px] active:scale-98"
@@ -627,7 +627,7 @@ export const CAPAManagerView: React.FC<CAPAManagerViewProps> = ({
                                 </button>
                               ) : (
                                 <span className="text-xs text-slate-500 italic p-2 bg-slate-50 rounded-lg border border-slate-200">
-                                  QMS Manager/Admin sign-off required to close
+                                  Manager/Super Admin sign-off required to close
                                 </span>
                               )
                             ) : (
@@ -636,7 +636,7 @@ export const CAPAManagerView: React.FC<CAPAManagerViewProps> = ({
                                   <Lock className="w-3.5 h-3.5" />
                                   <span>Closed & Verified</span>
                                 </span>
-                                {(userRole === 'QMS Manager' || userRole === 'Admin' || userRole === 'Super Administrator') && (
+                                {(userRole === 'Manager' || userRole === 'Super Admin') && (
                                   <button
                                     onClick={() => handleTransitionStatus(item.id, 'Open')}
                                     className="text-slate-400 hover:text-slate-600 underline text-xs p-2"

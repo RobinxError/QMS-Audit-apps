@@ -299,8 +299,8 @@ export const ChecklistManagerView: React.FC<ChecklistManagerViewProps> = ({
 
   // Approve ALL staged items into active checklist
   const handleApproveAllStagedItems = () => {
-    if (userRole === 'Management Viewer') {
-      alert('Viewers cannot approve checklist items. Please switch to QMS Manager or Super Admin role.');
+    if (userRole === 'Top Management') {
+      alert('Top Management accounts cannot approve checklist items. Please sign in as a Manager or the Super Admin.');
       return;
     }
     const approvedList = stagingItems.map((i) => ({ ...i, approvalStatus: 'Approved' as const }));

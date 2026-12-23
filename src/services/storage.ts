@@ -1,4 +1,4 @@
-import { AuditRecord, AuditSection, ChecklistItem, UserRole } from '../types/audit';
+import { AuditRecord, AuditSection, ChecklistItem, FactorySettings, UserRole } from '../types/audit';
 import { DEFAULT_SWEATER_SECTIONS } from '../data/defaultSections';
 import { DEFAULT_CHECKLIST_ITEMS } from '../data/defaultChecklists';
 import { calculateAuditScores } from './scoringEngine';
@@ -6,7 +6,8 @@ import { calculateAuditScores } from './scoringEngine';
 const STORAGE_KEYS = {
   SECTIONS: 'sweater_audit_sections_v2',
   CHECKLISTS: 'sweater_audit_checklists_v2',
-  AUDITS: 'sweater_audit_records_v2',
+  LEGACY_AUDITS: 'sweater_audit_records_v2',
+  USER_AUDITS_PREFIX: 'total_qms_audits_',
   ACTIVE_AUDIT_ID: 'sweater_active_audit_id_v2',
   USER_ROLE: 'sweater_user_role_v2',
   LANGUAGE: 'sweater_app_language_v2',
@@ -115,22 +116,22 @@ export function createDefaultSampleAudit(sections: AuditSection[], items: Checkl
 
   return {
     id: auditId,
-    title: 'C&A Comprehensive Buyer Compliance & ISO 9001 Technical Audit',
-    factoryName: 'Apex Sweater Mills Limited',
-    factoryLocation: 'Board Bazar, Gazipur, Bangladesh',
+    title: 'Comprehensive Buyer Compliance & ISO 9001 Technical Audit',
+    factoryName: '',
+    factoryLocation: '',
     auditType: 'Buyer Compliance Audit',
-    buyerName: 'C&A',
-    checklistVersion: 'C&A QMS Rev 4.2 / ISO 9001:2015',
-    auditDate: '2026-10-14',
+    buyerName: 'General Buyer',
+    checklistVersion: 'ISO 9001:2015',
+    auditDate: new Date().toISOString().slice(0, 10),
     auditTime: '09:30 BST',
-    floor: 'Floor 3 (Knitting & Linking)',
-    module: 'Module B - Fine Gauge Sweaters',
-    line: 'Line 02 & 04 (12GG Shima Seiki)',
-    orderOrPoNumber: 'PO-884210 / Order CA-SW-2026',
-    styleNumber: 'STY-SW-8890 (Men Crewneck Cotton/Cashmere)',
-    yarnLotNumber: 'LOT-DK-894 (100% BCI Combed Cotton 2/28 Nm)',
-    leadAuditor: 'Engr. Robiul Islam (Lead QMS Auditor)',
-    coAuditor: 'Nazrul Hassan (Quality Assurance Manager)',
+    floor: 'Main Production Floor',
+    module: 'Module A',
+    line: 'Line 01',
+    orderOrPoNumber: '',
+    styleNumber: '',
+    yarnLotNumber: '',
+    leadAuditor: '',
+    coAuditor: '',
     auditedDepartments: ['Knitting', 'Linking', 'Washing', 'QC', 'Product Safety'],
     status: 'In Progress',
     overallScore: scores.overallScore,
@@ -138,7 +139,57 @@ export function createDefaultSampleAudit(sections: AuditSection[], items: Checkl
     criticalFindingsCount: scores.criticalCount,
     sectionScores: scores.sectionScores,
     findings: initialFindings,
-    generalRemarks: 'Overall manufacturing discipline is strong with excellent 5S and calibrated equipment. However, 1 CRITICAL finding regarding broken needle accountability requires immediate senior management containment.',
+    generalRemarks: '',
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * Creates a clean initial audit record scoped strictly to an authenticated user and their factory profile.
+ */
+export function createNewUserAudit(
+  sections: AuditSection[],
+  items: ChecklistItem[],
+  ownerUserId: string,
+  factoryProfile?: FactorySettings | null,
+  leadAuditorName?: string
+): AuditRecord {
+  const shortUser = ownerUserId.replace(/[^a-zA-Z0-9]/g, '').slice(-4).toUpperCase() || 'USR';
+  const today = new Date().toISOString().slice(0, 10);
+  const year = today.slice(0, 4);
+  const randomSuffix = Math.floor(100 + Math.random() * 900);
+  const auditId = `AUD-${year}-${shortUser}-${randomSuffix}`;
+  const initialFindings: Record<string, any> = {};
+  const scores = calculateAuditScores(sections, items, initialFindings);
+
+  return {
+    id: auditId,
+    ownerUserId,
+    title: `${factoryProfile?.factoryName || 'Factory'} — Internal & Buyer Compliance Audit`,
+    factoryName: factoryProfile?.factoryName || '',
+    factoryLocation: factoryProfile?.factoryAddress || '',
+    auditType: 'Buyer Compliance Audit',
+    buyerName: 'General Buyer',
+    checklistVersion: factoryProfile?.isoCertifications?.split(',')[0]?.trim() || 'ISO 9001:2015',
+    auditDate: today,
+    auditTime: '09:00 BST',
+    floor: 'Main Floor',
+    module: 'Module A',
+    line: 'Line 01',
+    orderOrPoNumber: '',
+    styleNumber: '',
+    yarnLotNumber: '',
+    leadAuditor: leadAuditorName || factoryProfile?.contactPerson || factoryProfile?.headOfQMS || '',
+    coAuditor: '',
+    auditedDepartments: factoryProfile?.department ? [factoryProfile.department] : ['Quality Assurance'],
+    status: 'In Progress',
+    overallScore: scores.overallScore,
+    overallStatus: scores.overallStatus,
+    criticalFindingsCount: scores.criticalCount,
+    sectionScores: scores.sectionScores,
+    findings: initialFindings,
+    generalRemarks: '',
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };
@@ -186,37 +237,53 @@ export function saveChecklistItems(items: ChecklistItem[]) {
   }
 }
 
-export function loadAudits(sections: AuditSection[], items: ChecklistItem[]): AuditRecord[] {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEYS.AUDITS);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-    }
-  } catch (e) {
-    console.warn('Failed to load audits from storage:', e);
-  }
-
-  // Pre-seed default audit
-  const defaultAudit = createDefaultSampleAudit(sections, items);
-  saveAudits([defaultAudit]);
-  return [defaultAudit];
+function getUserAuditsCacheKey(userId: string) {
+  return `${STORAGE_KEYS.USER_AUDITS_PREFIX}${userId}`;
 }
 
-export function saveAudits(audits: AuditRecord[]) {
+export function clearUserAuditsCache(userId?: string) {
   try {
-    localStorage.setItem(STORAGE_KEYS.AUDITS, JSON.stringify(audits));
-    // Asynchronously sync with server if available
-    fetch('/api/audits', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(audits[0]),
-    }).catch(() => {
-      // Offline or network error handled gracefully
-    });
-  } catch (e) {
-    console.error('Failed to save audits:', e);
+    localStorage.removeItem(STORAGE_KEYS.LEGACY_AUDITS);
+    if (userId) {
+      localStorage.removeItem(getUserAuditsCacheKey(userId));
+    }
+  } catch {
+    // Ignore storage errors
   }
+}
+
+export function loadAuditsForUser(userId: string): AuditRecord[] {
+  if (!userId) return [];
+  try {
+    const raw = localStorage.getItem(getUserAuditsCacheKey(userId));
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return parsed.filter((a: AuditRecord) => a && a.ownerUserId === userId);
+      }
+    }
+  } catch (e) {
+    console.warn('Failed to load user audits from cache:', e);
+  }
+  return [];
+}
+
+export function saveAuditsForUser(userId: string, audits: AuditRecord[]) {
+  if (!userId) return;
+  try {
+    const scoped = audits.map((a) => ({ ...a, ownerUserId: userId }));
+    localStorage.setItem(getUserAuditsCacheKey(userId), JSON.stringify(scoped));
+  } catch (e) {
+    console.error('Failed to save user audits to cache:', e);
+  }
+}
+
+export function loadAudits(sections: AuditSection[], items: ChecklistItem[]): AuditRecord[] {
+  return [createDefaultSampleAudit(sections, items)];
+}
+
+export function saveAudits(_audits: AuditRecord[]) {
+  // No-op: audits are persisted strictly per authenticated user via saveAuditsForUser & /api/audits
 }
 
 export function loadUserRole(): UserRole {
@@ -224,7 +291,7 @@ export function loadUserRole(): UserRole {
     const role = localStorage.getItem(STORAGE_KEYS.USER_ROLE);
     if (role) return role as UserRole;
   } catch (e) {}
-  return 'QMS Manager';
+  return 'Manager';
 }
 
 export function saveUserRole(role: UserRole) {

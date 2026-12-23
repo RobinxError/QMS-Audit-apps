@@ -1,7 +1,9 @@
-import React from 'react';
-import { X, Printer, Download, Building, CheckCircle2, AlertTriangle, ShieldCheck, FileSpreadsheet } from 'lucide-react';
+import React, { useState } from 'react';
+import { X, Printer, FileText, AlertTriangle, FileSpreadsheet, RefreshCw, CheckCircle2 } from 'lucide-react';
 import { AuditRecord, AuditSection, ChecklistItem, FactorySettings } from '../types/audit';
 import { ScoreSummary } from '../services/scoringEngine';
+import { exportAuditToPdf } from '../services/pdfExport';
+import { buildSignOffEntries, getFactoryMeta } from '../services/reportData';
 
 interface ReportPrintModalProps {
   isOpen: boolean;
@@ -10,7 +12,7 @@ interface ReportPrintModalProps {
   sections: AuditSection[];
   checklistItems: ChecklistItem[];
   scoreSummary: ScoreSummary;
-  onExportExcel: () => void;
+  onExportExcel: () => void | Promise<unknown>;
   factorySettings?: FactorySettings;
 }
 
@@ -24,10 +26,54 @@ export const ReportPrintModal: React.FC<ReportPrintModalProps> = ({
   onExportExcel,
   factorySettings,
 }) => {
+  const [busyAction, setBusyAction] = useState<'pdf' | 'excel' | null>(null);
+  const [statusNotice, setStatusNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
   if (!isOpen) return null;
+
+  const meta = getFactoryMeta(audit, factorySettings);
+  const signOffEntries = buildSignOffEntries(audit, factorySettings);
 
   const handlePrint = () => {
     window.print();
+  };
+
+  const handleDownloadPdf = async () => {
+    setBusyAction('pdf');
+    setStatusNotice(null);
+    try {
+      const filename = await exportAuditToPdf(
+        audit,
+        sections,
+        checklistItems,
+        scoreSummary,
+        factorySettings
+      );
+      setStatusNotice({ type: 'success', text: `Downloaded PDF report: ${filename}` });
+    } catch (err) {
+      setStatusNotice({
+        type: 'error',
+        text: err instanceof Error ? `PDF export failed: ${err.message}` : 'PDF export failed. Please try again.',
+      });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleExportExcelClick = async () => {
+    setBusyAction('excel');
+    setStatusNotice(null);
+    try {
+      await onExportExcel();
+      setStatusNotice({ type: 'success', text: 'Excel report (.xlsx) generated and downloaded.' });
+    } catch (err) {
+      setStatusNotice({
+        type: 'error',
+        text: err instanceof Error ? `Excel export failed: ${err.message}` : 'Excel export failed. Please try again.',
+      });
+    } finally {
+      setBusyAction(null);
+    }
   };
 
   const ncItems = checklistItems.filter((item) => {
@@ -36,8 +82,8 @@ export const ReportPrintModal: React.FC<ReportPrintModalProps> = ({
   });
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-900/70 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4 overflow-y-auto">
-      <div className="bg-white rounded-2xl max-w-5xl w-full p-6 sm:p-10 shadow-2xl border border-slate-200 my-6 max-h-[95vh] overflow-y-auto print:max-h-none print:shadow-none print:p-0 print:border-none">
+    <div className="report-print-backdrop fixed inset-0 z-50 bg-slate-900/70 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4 overflow-y-auto print:static print:inset-auto print:bg-white print:p-0 print:block print:overflow-visible">
+      <div className="report-print-root bg-white rounded-2xl max-w-5xl w-full p-6 sm:p-10 shadow-2xl border border-slate-200 my-6 max-h-[95vh] overflow-y-auto print:my-0 print:max-w-none print:max-h-none print:overflow-visible print:shadow-none print:p-0 print:border-none print:rounded-none">
         {/* Modal Controls - Hidden during actual print */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 mb-6 border-b border-slate-200 print:hidden">
           <div className="flex items-center justify-between w-full sm:w-auto">
@@ -58,19 +104,30 @@ export const ReportPrintModal: React.FC<ReportPrintModalProps> = ({
 
           <div className="flex flex-wrap items-center gap-2">
             <button
-              onClick={onExportExcel}
-              className="flex-1 sm:flex-none px-3.5 py-2 text-xs font-bold rounded-xl bg-emerald-600 text-white hover:bg-emerald-700 flex items-center justify-center space-x-1.5 min-h-[44px] active:scale-95 shadow-xs"
+              onClick={handleExportExcelClick}
+              disabled={busyAction !== null}
+              className="flex-1 sm:flex-none px-3.5 py-2 text-xs font-bold rounded-xl bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-60 flex items-center justify-center space-x-1.5 min-h-[44px] active:scale-95 shadow-xs"
             >
-              <FileSpreadsheet className="w-4 h-4" />
-              <span>Export Excel (9 Sheets)</span>
+              {busyAction === 'excel' ? <RefreshCw className="w-4 h-4 animate-spin" /> : <FileSpreadsheet className="w-4 h-4" />}
+              <span>{busyAction === 'excel' ? 'Exporting...' : 'Export Excel (9 Sheets)'}</span>
+            </button>
+
+            <button
+              onClick={handleDownloadPdf}
+              disabled={busyAction !== null}
+              className="flex-1 sm:flex-none px-4 py-2 text-xs font-bold rounded-xl bg-blue-700 text-white hover:bg-blue-800 disabled:opacity-60 flex items-center justify-center space-x-1.5 min-h-[44px] active:scale-95 shadow-xs"
+            >
+              {busyAction === 'pdf' ? <RefreshCw className="w-4 h-4 animate-spin" /> : <FileText className="w-4 h-4" />}
+              <span>{busyAction === 'pdf' ? 'Building PDF...' : 'Download PDF (.pdf)'}</span>
             </button>
 
             <button
               onClick={handlePrint}
-              className="flex-1 sm:flex-none px-4 py-2 text-xs font-bold rounded-xl bg-blue-600 text-white hover:bg-blue-700 flex items-center justify-center space-x-1.5 min-h-[44px] active:scale-95 shadow-xs"
+              disabled={busyAction !== null}
+              className="flex-1 sm:flex-none px-3.5 py-2 text-xs font-bold rounded-xl bg-slate-100 text-slate-800 border border-slate-300 hover:bg-slate-200 disabled:opacity-60 flex items-center justify-center space-x-1.5 min-h-[44px] active:scale-95"
             >
               <Printer className="w-4 h-4" />
-              <span>Print / PDF</span>
+              <span>Print View</span>
             </button>
 
             <button
@@ -82,6 +139,23 @@ export const ReportPrintModal: React.FC<ReportPrintModalProps> = ({
             </button>
           </div>
         </div>
+
+        {statusNotice && (
+          <div
+            className={`mb-5 p-3 rounded-lg border text-xs flex items-center space-x-2 print:hidden ${
+              statusNotice.type === 'success'
+                ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                : 'bg-red-50 border-red-300 text-red-900'
+            }`}
+          >
+            {statusNotice.type === 'success' ? (
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            ) : (
+              <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+            )}
+            <span className="break-all font-medium">{statusNotice.text}</span>
+          </div>
+        )}
 
         {/* PRINTABLE REPORT CONTENT */}
         <div className="space-y-6 text-slate-800 text-xs sm:text-sm">
@@ -97,17 +171,27 @@ export const ReportPrintModal: React.FC<ReportPrintModalProps> = ({
                   />
                 )}
                 <div>
-                  <div className="text-xl sm:text-2xl font-black text-slate-900 uppercase tracking-tight">
-                    {factorySettings?.factoryName || audit.factoryName}
+                  <div className="text-[10px] font-bold uppercase tracking-wider text-blue-700">
+                    {meta.appName}
                   </div>
+                  <div className="text-xl sm:text-2xl font-black text-slate-900 uppercase tracking-tight">
+                    {meta.factoryName}
+                  </div>
+                  {meta.companyName !== 'N/A' && (
+                    <div className="text-xs text-slate-700 font-semibold">
+                      {meta.companyName}
+                    </div>
+                  )}
                   <div className="text-xs text-slate-600 font-medium">
-                    {factorySettings?.factoryAddress || audit.factoryLocation}
+                    {meta.factoryAddress}
                   </div>
                   <div className="text-[11px] text-slate-500 font-mono mt-0.5">
-                    Reg: {factorySettings?.registrationNumber || 'BGMEA-REG-20419'} • {factorySettings?.isoCertifications || 'ISO 9001:2015 Certified Sweater Manufacturing Facility'}
+                    {meta.contactPerson !== 'N/A' ? `Contact: ${meta.contactPerson}` : `Reg: ${meta.registrationNumber}`}
+                    {meta.department !== 'N/A' ? ` • Dept: ${meta.department}` : ''}
+                    {meta.isoCertifications !== 'N/A' ? ` • ${meta.isoCertifications}` : ''}
                   </div>
                   <div className="text-[10px] text-slate-400 font-mono">
-                    Tel: {factorySettings?.contactPhone || '+880 2-9298412'} • Email: {factorySettings?.contactEmail || 'compliance@apexsweater.com'}
+                    Tel: {meta.contactPhone} • Email: {meta.contactEmail}
                   </div>
                 </div>
               </div>
@@ -120,7 +204,7 @@ export const ReportPrintModal: React.FC<ReportPrintModalProps> = ({
                   Date: {audit.auditDate} • {audit.auditTime}
                 </div>
                 <div className="text-[10px] text-emerald-700 font-bold mt-0.5">
-                  QMS Certified Export Facility
+                  {meta.registrationNumber !== 'N/A' ? `Reg: ${meta.registrationNumber}` : meta.appName}
                 </div>
               </div>
             </div>
@@ -318,30 +402,16 @@ export const ReportPrintModal: React.FC<ReportPrintModalProps> = ({
           )}
 
           {/* Official Sign-Off Signatures Block */}
-          <div className="pt-8 border-t border-slate-300 grid grid-cols-3 gap-6 text-center text-xs">
-            <div>
-              <div className="border-b border-slate-400 pb-1 font-bold text-slate-900">
-                {audit.leadAuditor}
+          <div className="pt-8 border-t border-slate-300 grid grid-cols-2 sm:grid-cols-4 gap-5 text-center text-xs break-inside-avoid">
+            {signOffEntries.map((entry) => (
+              <div key={entry.role}>
+                <div className="border-b border-slate-400 pb-1 font-bold text-slate-900">
+                  {entry.officialName}
+                </div>
+                <div className="text-slate-500 mt-1">{entry.role}</div>
+                <div className="text-[10px] text-slate-400 mt-0.5">{entry.approvalStatus}</div>
               </div>
-              <div className="text-slate-500 mt-1">Lead QMS Auditor</div>
-              <div className="text-[10px] text-slate-400 mt-0.5">Date: {audit.auditDate}</div>
-            </div>
-
-            <div>
-              <div className="border-b border-slate-400 pb-1 font-bold text-slate-900">
-                Nazrul Hassan
-              </div>
-              <div className="text-slate-500 mt-1">Quality Assurance Manager</div>
-              <div className="text-[10px] text-slate-400 mt-0.5">Verification & Approval</div>
-            </div>
-
-            <div>
-              <div className="border-b border-slate-400 pb-1 font-bold text-slate-900">
-                Engr. M. A. Rahman
-              </div>
-              <div className="text-slate-500 mt-1">Factory General Manager</div>
-              <div className="text-[10px] text-slate-400 mt-0.5">Executive Management Sign-Off</div>
-            </div>
+            ))}
           </div>
         </div>
       </div>

@@ -1,0 +1,33 @@
+name = "total-qms-auth-worker"
+main = "src/index.ts"
+compatibility_date = "2025-04-01"
+workers_dev = true
+
+# Connected to the existing total-qms-auth-db database.
+[[d1_databases]]
+binding = "DB"
+database_name = "total-qms-auth-db"
+database_id = "7a328aae-2d99-4aab-b994-cf68b596d40c"
+migrations_dir = "migrations"
+
+[vars]
+APP_NAME = "Total QMS Audit Management"
+# Comma-separated list of authorized HTTPS production origins (no trailing slashes)
+ALLOWED_ORIGINS = "https://qms-audit-apps.pages.dev,http://localhost:3000,http://localhost:5173"
+EMAILJS_SERVICE_ID = "service_q1hdq8o"
+EMAILJS_TEMPLATE_ID = "template_6hxuh7o"
+EMAILJS_PUBLIC_KEY = "N-CmpmFFFCpOnTuQO"
+FIREBASE_PROJECT_ID = "encoded-list-ck4jk"
+FIREBASE_DATABASE_ID = "ai-studio-sweaterfactoryau-b7ee53c1-1166-4ab4-9c48-40e0b85f6754"
+OTP_EXPIRY_MINUTES = "15"
+OTP_RESEND_COOLDOWN_SECONDS = "60"
+OTP_MAX_VERIFY_ATTEMPTS = "5"
+OTP_MAX_SENDS_PER_WINDOW = "5"
+
+# Required Cloudflare Worker Secrets (set with: npx wrangler secret put <NAME>)
+# NEVER put real values in this file or commit them to GitHub:
+#   EMAILJS_PRIVATE_KEY      -> Optional EmailJS Private Key (sent as accessToken)
+#   OTP_HMAC_SECRET          -> 32+ random bytes (hex) for HMAC-SHA256 OTP hashing
+#   SESSION_SECRET           -> 32+ random bytes (hex) for session integrity
+#   FIREBASE_WEB_API_KEY     -> Existing Firebase Web API key (for Identity Toolkit password reset email)
+#   BOOTSTRAP_SETUP_TOKEN    -> Optional one-time token for initial Primary Super Admin setup

@@ -1,0 +1,16 @@
+[
+  {
+    "id": "otp_cf2e39489ec6",
+    "userId": "usr-6e6c52f91833",
+    "email": "rbac.test.tmp@example.com",
+    "purpose": "email_verify",
+    "codeHash": "ac1c0f94fa861a324550e0bdcd22bb03dfeb6f0d889986d868a65f8a1643df92",
+    "salt": "15f380528db57ad54883675711abe4c9",
+    "expiresAt": 1797821409978,
+    "attempts": 0,
+    "maxAttempts": 5,
+    "used": false,
+    "createdAt": 1797821109978,
+    "requestedByIp": "127.0.0.1"
+  }
+]

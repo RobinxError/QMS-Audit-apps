@@ -1,0 +1,363 @@
+[
+  {
+    "id": "role-super-admin",
+    "name": "Super Admin",
+    "description": "Exclusive to the single Primary Super Admin (Robin Hossain). Complete control over users, roles, permissions, factories, audits, and Google Sheets sync.",
+    "isSystem": true,
+    "isProtected": true,
+    "permissions": {
+      "dashboard": {
+        "view": true,
+        "create": true,
+        "edit": true,
+        "delete": true,
+        "approve": true,
+        "export": true
+      },
+      "audits": {
+        "view": true,
+        "create": true,
+        "edit": true,
+        "delete": true,
+        "approve": true,
+        "export": true
+      },
+      "checklists": {
+        "view": true,
+        "create": true,
+        "edit": true,
+        "delete": true,
+        "approve": true,
+        "export": true
+      },
+      "capa": {
+        "view": true,
+        "create": true,
+        "edit": true,
+        "delete": true,
+        "approve": true,
+        "export": true
+      },
+      "iso": {
+        "view": true,
+        "create": true,
+        "edit": true,
+        "delete": true,
+        "approve": true,
+        "export": true
+      },
+      "reports": {
+        "view": true,
+        "create": true,
+        "edit": true,
+        "delete": true,
+        "approve": true,
+        "export": true
+      },
+      "factories": {
+        "view": true,
+        "create": true,
+        "edit": true,
+        "delete": true,
+        "approve": true,
+        "export": true
+      },
+      "users": {
+        "view": true,
+        "create": true,
+        "edit": true,
+        "delete": true,
+        "approve": true,
+        "export": true
+      },
+      "roles": {
+        "view": true,
+        "create": true,
+        "edit": true,
+        "delete": true,
+        "approve": true,
+        "export": true
+      },
+      "system": {
+        "view": true,
+        "create": true,
+        "edit": true,
+        "delete": true,
+        "approve": true,
+        "export": true
+      }
+    },
+    "createdAt": "2026-12-21T02:40:47.227Z",
+    "updatedAt": "2026-12-21T02:40:47.227Z"
+  },
+  {
+    "id": "role-manager",
+    "name": "Manager",
+    "description": "Manages authorized audit activities, monitors findings, reviews audit reports, manages assigned team members, monitors CAPAs, and accesses authorized reports & exports.",
+    "isSystem": true,
+    "permissions": {
+      "dashboard": {
+        "view": true,
+        "create": false,
+        "edit": false,
+        "delete": false,
+        "approve": false,
+        "export": true
+      },
+      "audits": {
+        "view": true,
+        "create": true,
+        "edit": true,
+        "delete": false,
+        "approve": true,
+        "export": true
+      },
+      "checklists": {
+        "view": true,
+        "create": true,
+        "edit": true,
+        "delete": false,
+        "approve": true,
+        "export": true
+      },
+      "capa": {
+        "view": true,
+        "create": true,
+        "edit": true,
+        "delete": false,
+        "approve": true,
+        "export": true
+      },
+      "iso": {
+        "view": true,
+        "create": false,
+        "edit": false,
+        "delete": false,
+        "approve": false,
+        "export": true
+      },
+      "reports": {
+        "view": true,
+        "create": true,
+        "edit": true,
+        "delete": false,
+        "approve": true,
+        "export": true
+      },
+      "factories": {
+        "view": true,
+        "create": false,
+        "edit": true,
+        "delete": false,
+        "approve": false,
+        "export": false
+      },
+      "users": {
+        "view": false,
+        "create": false,
+        "edit": false,
+        "delete": false,
+        "approve": false,
+        "export": false
+      },
+      "roles": {
+        "view": false,
+        "create": false,
+        "edit": false,
+        "delete": false,
+        "approve": false,
+        "export": false
+      },
+      "system": {
+        "view": false,
+        "create": false,
+        "edit": false,
+        "delete": false,
+        "approve": false,
+        "export": false
+      }
+    },
+    "createdAt": "2026-12-21T02:40:47.227Z",
+    "updatedAt": "2026-12-21T02:40:47.227Z"
+  },
+  {
+    "id": "role-executive-officer",
+    "name": "Executive / Officer",
+    "description": "Creates audit records, submits observations, updates assigned findings, uploads supporting documents, updates CAPA status, and views assigned audit information.",
+    "isSystem": true,
+    "permissions": {
+      "dashboard": {
+        "view": true,
+        "create": false,
+        "edit": false,
+        "delete": false,
+        "approve": false,
+        "export": false
+      },
+      "audits": {
+        "view": true,
+        "create": true,
+        "edit": true,
+        "delete": false,
+        "approve": false,
+        "export": true
+      },
+      "checklists": {
+        "view": true,
+        "create": true,
+        "edit": true,
+        "delete": false,
+        "approve": false,
+        "export": false
+      },
+      "capa": {
+        "view": true,
+        "create": true,
+        "edit": true,
+        "delete": false,
+        "approve": false,
+        "export": false
+      },
+      "iso": {
+        "view": true,
+        "create": false,
+        "edit": false,
+        "delete": false,
+        "approve": false,
+        "export": false
+      },
+      "reports": {
+        "view": true,
+        "create": false,
+        "edit": false,
+        "delete": false,
+        "approve": false,
+        "export": true
+      },
+      "factories": {
+        "view": true,
+        "create": false,
+        "edit": false,
+        "delete": false,
+        "approve": false,
+        "export": false
+      },
+      "users": {
+        "view": false,
+        "create": false,
+        "edit": false,
+        "delete": false,
+        "approve": false,
+        "export": false
+      },
+      "roles": {
+        "view": false,
+        "create": false,
+        "edit": false,
+        "delete": false,
+        "approve": false,
+        "export": false
+      },
+      "system": {
+        "view": false,
+        "create": false,
+        "edit": false,
+        "delete": false,
+        "approve": false,
+        "export": false
+      }
+    },
+    "createdAt": "2026-12-21T02:40:47.227Z",
+    "updatedAt": "2026-12-21T02:40:47.227Z"
+  },
+  {
+    "id": "role-top-management",
+    "name": "Top Management",
+    "description": "Accesses management-level dashboards, views audit summaries and reports, monitors factory performance, reviews findings & compliance status, and exports authorized reports.",
+    "isSystem": true,
+    "permissions": {
+      "dashboard": {
+        "view": true,
+        "create": false,
+        "edit": false,
+        "delete": false,
+        "approve": false,
+        "export": true
+      },
+      "audits": {
+        "view": true,
+        "create": false,
+        "edit": false,
+        "delete": false,
+        "approve": false,
+        "export": true
+      },
+      "checklists": {
+        "view": true,
+        "create": false,
+        "edit": false,
+        "delete": false,
+        "approve": false,
+        "export": false
+      },
+      "capa": {
+        "view": true,
+        "create": false,
+        "edit": false,
+        "delete": false,
+        "approve": false,
+        "export": true
+      },
+      "iso": {
+        "view": true,
+        "create": false,
+        "edit": false,
+        "delete": false,
+        "approve": false,
+        "export": true
+      },
+      "reports": {
+        "view": true,
+        "create": false,
+        "edit": false,
+        "delete": false,
+        "approve": false,
+        "export": true
+      },
+      "factories": {
+        "view": true,
+        "create": false,
+        "edit": false,
+        "delete": false,
+        "approve": false,
+        "export": false
+      },
+      "users": {
+        "view": false,
+        "create": false,
+        "edit": false,
+        "delete": false,
+        "approve": false,
+        "export": false
+      },
+      "roles": {
+        "view": false,
+        "create": false,
+        "edit": false,
+        "delete": false,
+        "approve": false,
+        "export": false
+      },
+      "system": {
+        "view": false,
+        "create": false,
+        "edit": false,
+        "delete": false,
+        "approve": false,
+        "export": false
+      }
+    },
+    "createdAt": "2026-12-21T02:40:47.227Z",
+    "updatedAt": "2026-12-21T02:40:47.227Z"
+  }
+]

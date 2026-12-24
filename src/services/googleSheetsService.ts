@@ -1,13 +1,11 @@
-import { initializeApp, getApps } from 'firebase/app';
 import {
-  getAuth,
   GoogleAuthProvider,
   signInWithPopup,
   signOut,
   onAuthStateChanged,
   type User,
 } from 'firebase/auth';
-import firebaseConfig from '../../firebase-applet-config.json';
+import { getFirebaseAuth as getSharedFirebaseAuth } from './firebaseClient';
 import type { SheetSyncQueueItem, SheetSyncRowPayload } from '../types/audit';
 
 export const SHEETS_SCOPE = 'https://www.googleapis.com/auth/spreadsheets';
@@ -35,8 +33,7 @@ let inMemoryUser: { email: string; displayName: string } | null = null;
 let tokenListenersInitialized = false;
 
 function getFirebaseAuth() {
-  const app = getApps().length > 0 ? getApps()[0] : initializeApp(firebaseConfig);
-  const auth = getAuth(app);
+  const auth = getSharedFirebaseAuth();
   if (!tokenListenersInitialized) {
     tokenListenersInitialized = true;
     onAuthStateChanged(auth, (fbUser: User | null) => {

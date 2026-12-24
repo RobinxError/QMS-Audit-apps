@@ -148,7 +148,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   const [preAuthToken, setPreAuthToken] = useState('');
   const [maskedEmail, setMaskedEmail] = useState('');
   const [otpCode, setOtpCode] = useState('');
-  const [otpExpiresIn, setOtpExpiresIn] = useState(300);
+  const [otpExpiresIn, setOtpExpiresIn] = useState(900);
   const [resendCooldown, setResendCooldown] = useState(0);
 
   // One-time First Super Admin Bootstrap fields
@@ -317,7 +317,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
         setMaskedEmail(res.maskedEmail || '');
         setPassword('');
         setOtpCode('');
-        setOtpExpiresIn(res.expiresInSeconds || 300);
+        setOtpExpiresIn(res.expiresInSeconds || 900);
         setResendCooldown(res.otpSent ? 60 : 0);
         setScreen('verify-login');
         setSuccessMessage(
@@ -343,6 +343,16 @@ export const AuthGate: React.FC<AuthGateProps> = ({
         return;
       }
 
+      if (res.approvalPending) {
+        setErrorMessage(
+          res.error ||
+            (language === 'EN'
+              ? 'Your email is verified, and your account is currently Pending Super Admin Approval. You will be able to sign in once approved.'
+              : 'আপনার ইমেইল যাচাই হয়েছে এবং আপনার অ্যাকাউন্টটি বর্তমানে সুপার অ্যাডমিনের অনুমোদনের অপেক্ষায় রয়েছে। অনুমোদনের পর আপনি লগইন করতে পারবেন।')
+        );
+        return;
+      }
+
       setErrorMessage(res.error || 'Authentication failed.');
       if (res.remainingSeconds) {
         setLockoutRemaining(res.remainingSeconds);
@@ -357,7 +367,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     setPreAuthToken(unverifiedNotice.preAuthToken);
     setMaskedEmail(unverifiedNotice.maskedEmail);
     setOtpCode('');
-    setOtpExpiresIn(300);
+    setOtpExpiresIn(900);
     setResendCooldown(0);
     resetMessages();
     setScreen('verify-email');
@@ -401,7 +411,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
         setPreAuthToken(res.preAuthToken);
         setMaskedEmail(res.maskedEmail || regEmail);
         setOtpCode('');
-        setOtpExpiresIn(res.expiresInSeconds || 300);
+        setOtpExpiresIn(res.expiresInSeconds || 900);
         setResendCooldown(res.otpSent ? 60 : 0);
         setSmtpConfigured(res.emailConfigured !== false && res.smtpConfigured !== false);
         setScreen('verify-email');
@@ -460,7 +470,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     try {
       const res = await resendEmailOtpCode(preAuthToken);
       if (res.success) {
-        setOtpExpiresIn(res.expiresInSeconds || 300);
+        setOtpExpiresIn(res.expiresInSeconds || 900);
         setResendCooldown(60);
         setOtpCode('');
         setSuccessMessage(res.message || 'A new verification code has been emailed.');
@@ -507,7 +517,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     try {
       const res = await resendLoginOtpCode(preAuthToken);
       if (res.success) {
-        setOtpExpiresIn(res.expiresInSeconds || 300);
+        setOtpExpiresIn(res.expiresInSeconds || 900);
         setResendCooldown(60);
         setOtpCode('');
         setSuccessMessage(res.message || 'A new login verification code has been emailed.');
@@ -527,8 +537,18 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     try {
       const res = await requestPasswordResetOtp(resetEmail);
       if (res.success) {
+        if (res.usedFirebaseReset) {
+          setScreen('login');
+          setSuccessMessage(
+            res.message ||
+              (language === 'EN'
+                ? 'If an account matches that email, a secure password reset link has been sent.'
+                : 'এই ইমেইলের সাথে কোনো অ্যাকাউন্ট থাকলে একটি নিরাপদ পাসওয়ার্ড রিসেট লিংক পাঠানো হয়েছে।')
+          );
+          return;
+        }
         setMaskedEmail(res.maskedEmail || resetEmail);
-        setOtpExpiresIn(300);
+        setOtpExpiresIn(900);
         setResendCooldown(60);
         setResetOtp('');
         setScreen('reset-otp');
@@ -595,7 +615,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
         setPreAuthToken(res.preAuthToken);
         setMaskedEmail(res.maskedEmail || bootEmail);
         setOtpCode('');
-        setOtpExpiresIn(res.expiresInSeconds || 300);
+        setOtpExpiresIn(res.expiresInSeconds || 900);
         setResendCooldown(res.otpSent ? 60 : 0);
         setBootPassword('');
         setBootConfirmPassword('');
@@ -643,7 +663,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     try {
       const res = await bootstrapResendOtp(preAuthToken);
       if (res.success) {
-        setOtpExpiresIn(res.expiresInSeconds || 300);
+        setOtpExpiresIn(res.expiresInSeconds || 900);
         setResendCooldown(60);
         setOtpCode('');
         setSuccessMessage(res.message || 'A new verification code has been emailed.');
@@ -1678,8 +1698,8 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                       </select>
                       <p className="text-[10px] text-slate-500 mt-1">
                         {language === 'EN'
-                          ? 'Verify the 6-digit EmailJS code sent to your email to activate your account and sign in automatically.'
-                          : 'ইমেইলে পাঠানো ৬-সংখ্যার EmailJS কোড যাচাই করলেই আপনার অ্যাকাউন্ট স্বয়ংক্রিয়ভাবে সক্রিয় ও লগইন হবে।'}
+                          ? 'Verify the 6-digit code (valid for 15 minutes) sent to your email. After verification, your account will await Super Admin approval.'
+                          : 'ইমেইলে পাঠানো ৬-সংখ্যার কোড (১৫ মিনিট মেয়াদ) যাচাই করুন। যাচাইয়ের পর আপনার অ্যাকাউন্টটি সুপার অ্যাডমিনের অনুমোদনের অপেক্ষায় থাকবে।'}
                       </p>
                     </div>
 

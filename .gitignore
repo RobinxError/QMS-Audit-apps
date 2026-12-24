@@ -6,3 +6,6 @@ coverage/
 *.log
 .env*
 !.env.example
+*.local.sql
+.wrangler/
+cloudflare-worker/node_modules/

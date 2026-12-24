@@ -1,10 +1,11 @@
 import type { QmsJobPosting } from '../types/audit';
+import { buildApiUrl } from './apiBase';
 
 async function apiJson<T = any>(
   url: string,
   options: RequestInit = {}
 ): Promise<{ ok: boolean; status: number; data: T }> {
-  const res = await fetch(url, {
+  const res = await fetch(buildApiUrl(url), {
     ...options,
     credentials: 'include',
     headers: {

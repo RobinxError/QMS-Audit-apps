@@ -12,6 +12,8 @@ import {
   SecuritySystemStatus,
 } from '../types/audit';
 import { DEFAULT_FACTORY_SETTINGS } from '../data/defaultSettings';
+import { buildApiUrl } from './apiBase';
+import { sendFirebasePasswordReset } from './firebaseClient';
 
 const STORAGE_KEYS = {
   LEGACY_AUTH_TOKEN: 'sweater_audit_auth_token_v2',
@@ -40,7 +42,7 @@ async function apiFetch<T = any>(
   url: string,
   options: RequestInit = {}
 ): Promise<{ ok: boolean; status: number; data: T }> {
-  const res = await fetch(url, {
+  const res = await fetch(buildApiUrl(url), {
     ...options,
     credentials: 'include',
     headers: {
@@ -752,8 +754,27 @@ export async function resendAdminTwoFactorEmail(
 
 export async function requestPasswordResetOtp(
   email: string
-): Promise<{ success: boolean; message?: string; error?: string; maskedEmail?: string; smtpConfigured?: boolean }> {
+): Promise<{
+  success: boolean;
+  message?: string;
+  error?: string;
+  maskedEmail?: string;
+  smtpConfigured?: boolean;
+  usedFirebaseReset?: boolean;
+}> {
   try {
+    // Prefer Firebase Authentication's built-in secure password-reset email first
+    const fbRes = await sendFirebasePasswordReset(email);
+    if (fbRes.usedFirebase) {
+      return {
+        success: fbRes.success,
+        message: fbRes.message || undefined,
+        error: fbRes.error,
+        usedFirebaseReset: true,
+      };
+    }
+
+    // Fallback to backend Worker/Express /api/auth/forgot-password if Firebase email/password provider isn't enabled yet
     const { ok, data } = await apiFetch('/api/auth/forgot-password', {
       method: 'POST',
       body: JSON.stringify({ email }),
@@ -764,6 +785,7 @@ export async function requestPasswordResetOtp(
       error: data.error,
       maskedEmail: data.maskedEmail,
       smtpConfigured: data.smtpConfigured,
+      usedFirebaseReset: false,
     };
   } catch (err: any) {
     return { success: false, error: err.message || 'Failed to request password reset.' };

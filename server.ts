@@ -996,7 +996,8 @@ app.get('/api/auth/status', (_req, res) => {
     emailService,
     smtpConfigured: emailConfigured,
     requireEmailVerification: true,
-    requireAdminApproval: false,
+    requireAdminApproval: true,
+    otpExpiryMinutes: 15,
     enforceAdmin2FA: false,
     hasAnyAdmin,
     bootstrapCompleted,
@@ -1095,7 +1096,7 @@ app.post('/api/auth/bootstrap/init', async (req, res) => {
         });
         const sendLimit = checkOtpSendRateLimit(`${cleanEmail}:email_verify`);
         let otpSent = false;
-        let expiresInSeconds = 300;
+        let expiresInSeconds = 900;
         if (sendLimit.allowed) {
           const otp = createHashedOtp({ email: existingByEmail.email, purpose: 'email_verify', userId: existingByEmail.id, ip });
           expiresInSeconds = otp.expiresInSeconds;
@@ -1482,7 +1483,7 @@ app.post('/api/auth/register', async (req, res) => {
     const existingRegIds = new Set(serverUsers.map((u) => u.registrationId || u.id));
     const registrationId = generateRegistrationId(existingRegIds);
 
-    // Self-registered accounts start Pending until 6-digit EmailJS OTP verification succeeds (no manual approval required)
+    // Self-registered accounts remain Pending until email OTP is verified AND a Super Admin approves the request
     const newUser: StoredUserRecord = {
       id: 'usr-' + crypto.randomBytes(6).toString('hex'),
       registrationId,
@@ -1549,7 +1550,7 @@ app.post('/api/auth/register', async (req, res) => {
       success: true,
       registrationId,
       requiresEmailVerification: true,
-      approvalRequired: false,
+      approvalRequired: true,
       preAuthToken,
       maskedEmail: maskEmail(newUser.email),
       expiresInSeconds: otp.expiresInSeconds,
@@ -1558,7 +1559,7 @@ app.post('/api/auth/register', async (req, res) => {
       emailService: mailResult.provider,
       smtpConfigured: mailResult.smtpConfigured,
       message: mailResult.sent
-        ? `Account created! A 6-digit verification code has been sent to ${maskEmail(newUser.email)} via EmailJS. Enter the code to activate and sign in immediately.`
+        ? `Account created! A 6-digit verification code (valid for 15 minutes) has been sent to ${maskEmail(newUser.email)}. After verifying your email, your account will remain Pending Super Admin Approval.`
         : mailResult.error ||
           'Account created, but EmailJS is not configured yet. Please set EMAILJS_SERVICE_ID, EMAILJS_TEMPLATE_ID, and EMAILJS_PUBLIC_KEY in environment variables.',
     });
@@ -1680,7 +1681,7 @@ app.post('/api/auth/login', async (req, res) => {
     if (!user.emailVerified) {
       const preAuthToken = createPreAuthToken({ userId: user.id, purpose: 'email_verify', ip });
       let otpSent = false;
-      let expiresInSeconds = 300;
+      let expiresInSeconds = 900;
       const emailConfigured = isEmailServiceConfigured();
       const emailService = getActiveEmailProvider();
 
@@ -1754,13 +1755,25 @@ app.post('/api/auth/login', async (req, res) => {
       });
     }
 
-    // Ensure legacy email-verified accounts are no longer blocked by removed manual approval
-    if (user.approvalStatus !== 'Approved' || user.status === 'Pending') {
-      user.approvalStatus = 'Approved';
-      user.status = 'Active';
-      user.approvedBy = user.approvedBy || 'EmailJS OTP Verification';
-      user.approvedAt = user.approvedAt || new Date().toISOString();
-      saveUsersToDisk(serverUsers);
+    // Block login until Super Admin approves the email-verified registration request
+    if (user.approvalStatus === 'Pending' || user.status === 'Pending') {
+      recordLoginHistory({
+        userId: user.id,
+        username: user.username,
+        email: user.email,
+        role: user.role,
+        loginType: 'standard',
+        status: 'blocked',
+        reason: 'Pending Super Admin approval',
+        ip,
+        userAgent,
+      });
+      return res.status(403).json({
+        success: false,
+        approvalPending: true,
+        error:
+          'Your email is verified, and your account is currently Pending Super Admin Approval. You will be able to sign in once a Super Admin approves your registration.',
+      });
     }
 
     // Send 6-digit Login OTP via EmailJS before issuing session cookie
@@ -2109,17 +2122,10 @@ app.post('/api/auth/verify-email-otp', (req, res) => {
 
     user.emailVerified = true;
     user.emailVerifiedAt = new Date().toISOString();
-    // Auto-activate upon successful EmailJS OTP verification (no manual approval required)
-    if (user.approvalStatus !== 'Rejected') {
-      user.approvalStatus = 'Approved';
-      user.approvedBy = user.approvedBy || 'EmailJS OTP Verification';
-      user.approvedAt = user.approvedAt || user.emailVerifiedAt;
-      user.status = 'Active';
-    }
-    saveUsersToDisk(serverUsers);
-    consumePreAuthToken(preAuthToken);
 
     if (user.approvalStatus === 'Rejected') {
+      saveUsersToDisk(serverUsers);
+      consumePreAuthToken(preAuthToken);
       return res.status(403).json({
         success: false,
         error: user.rejectionReason
@@ -2128,14 +2134,44 @@ app.post('/api/auth/verify-email-otp', (req, res) => {
       });
     }
 
+    // Keep newly verified self-registered accounts in Pending Super Admin Approval status
+    if (user.approvalStatus !== 'Approved') {
+      user.approvalStatus = 'Pending';
+      user.status = 'Pending';
+      saveUsersToDisk(serverUsers);
+      consumePreAuthToken(preAuthToken);
+
+      recordSecurityLog({
+        actorId: user.id,
+        actorUsername: user.username,
+        actorRole: user.role,
+        action: 'email_verified_pending_approval',
+        targetUserId: user.id,
+        targetUsername: user.username,
+        details: 'User verified registration email with 6-digit OTP; account awaits Super Admin approval.',
+        ip,
+      });
+
+      return res.json({
+        success: true,
+        approvalPending: true,
+        registrationId: user.registrationId,
+        message:
+          'Email verified successfully! Your registration request is now Pending Super Admin Approval. You will be able to sign in once approved by a Super Admin.',
+      });
+    }
+
+    saveUsersToDisk(serverUsers);
+    consumePreAuthToken(preAuthToken);
+
     recordSecurityLog({
       actorId: user.id,
       actorUsername: user.username,
       actorRole: user.role,
-      action: 'email_verified_activated',
+      action: 'email_verified_approved_login',
       targetUserId: user.id,
       targetUsername: user.username,
-      details: 'User verified registration email with 6-digit EmailJS OTP and was automatically activated.',
+      details: 'Approved user verified email with 6-digit OTP and signed in.',
       ip,
     });
 

@@ -27,14 +27,14 @@ const TOTP_MASTER_KEY = crypto
   .digest();
 
 export const SESSION_COOKIE_NAME = 'sa_session';
-export const OTP_EXPIRY_MS = 5 * 60 * 1000; // 5 minutes
+export const OTP_EXPIRY_MS = 15 * 60 * 1000; // 15 minutes
 export const OTP_RESEND_COOLDOWN_MS = 60 * 1000; // 60 seconds
 export const OTP_MAX_SENDS_PER_WINDOW = 5;
 export const OTP_SEND_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
 export const OTP_MAX_VERIFY_ATTEMPTS = 5;
 export const LOCKOUT_MAX_ATTEMPTS = 5;
 export const LOCKOUT_DURATION_MS = 15 * 60 * 1000; // 15 minutes
-export const PRE_AUTH_TTL_MS = 10 * 60 * 1000; // 10 minutes
+export const PRE_AUTH_TTL_MS = 20 * 60 * 1000; // 20 minutes (covers 15-min OTP)
 export const STANDARD_SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 export const ADMIN_SESSION_TTL_MS = 8 * 60 * 60 * 1000; // 8 hours
 export const GUEST_SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
@@ -245,10 +245,10 @@ let securityConfig: SecurityPolicyConfig = safeReadJson<SecurityPolicyConfig>(SE
   requireAdminApproval: false,
   enforceAdmin2FA: false,
 });
-// Ensure Email OTP stays enabled and manual approval / legacy 2FA stay disabled by default
+// Ensure Email OTP and Super Admin Pending Approval stay enabled by default
 securityConfig.enforceAdmin2FA = false;
 securityConfig.requireEmailVerification = true;
-securityConfig.requireAdminApproval = false;
+securityConfig.requireAdminApproval = true;
 
 // Active sessions and short-lived pre-auth tokens (keyed by SHA-256 hash)
 const activeSessions = new Map<string, SessionRecord>();
@@ -1019,7 +1019,7 @@ export async function sendOtpEmail(params: {
   const recipientName = params.recipientName || 'User';
   const subject = subjectMap[params.purpose];
   const title = titleMap[params.purpose];
-  const text = `${OFFICIAL_APP_NAME} - ${title}\n\nHello ${recipientName},\nYour 6-digit verification code for ${OFFICIAL_APP_NAME} is: ${params.code}\n\nThis code expires in 5 minutes. Never share this code with anyone.`;
+  const text = `${OFFICIAL_APP_NAME} - ${title}\n\nHello ${recipientName},\nYour 6-digit verification code for ${OFFICIAL_APP_NAME} is: ${params.code}\n\nThis code expires in 15 minutes. Never share this code with anyone.`;
 
   if (provider === 'emailjs') {
     const result = await sendEmailViaEmailJs({
@@ -1033,7 +1033,8 @@ export async function sendOtpEmail(params: {
       otp: params.code,
       purpose: title,
       app_name: OFFICIAL_APP_NAME,
-      expiry_minutes: '5',
+      from_name: OFFICIAL_APP_NAME,
+      expiry_minutes: '15',
       subject,
       message: text,
     });
@@ -1062,7 +1063,7 @@ export async function sendOtpEmail(params: {
     <div style="background: #ffffff; border: 1px solid #e2e8f0; border-top: none; padding: 28px 24px; border-radius: 0 0 12px 12px;">
       <h2 style="margin: 0 0 12px; font-size: 18px; color: #0f172a;">${safeTitle}</h2>
       <p style="margin: 0 0 16px; font-size: 14px; color: #334155; line-height: 1.5;">
-        Hello ${safeName}, use the following 6-digit verification code for your <strong>${safeApp}</strong> account. This code expires in <strong>5 minutes</strong>.
+        Hello ${safeName}, use the following 6-digit verification code for your <strong>${safeApp}</strong> account. This code expires in <strong>15 minutes</strong>.
       </p>
       <div style="background: #f1f5f9; border: 1px solid #cbd5e1; border-radius: 10px; padding: 18px; text-align: center; margin: 20px 0;">
         <span style="font-family: 'Courier New', monospace; font-size: 32px; font-weight: 700; letter-spacing: 8px; color: #0f172a;">${safeCode}</span>

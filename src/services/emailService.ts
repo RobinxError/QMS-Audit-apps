@@ -77,7 +77,7 @@ export async function sendVerificationEmailViaBrowser(
 
   initEmailJs();
 
-  const expiryMinutes = String(params.expiryMinutes ?? 5);
+  const expiryMinutes = String(params.expiryMinutes ?? 15);
   const subject = `${APP_NAME} — ${params.purpose} Code`;
   const message = `${APP_NAME} - ${params.purpose}\n\nHello ${params.toName || 'User'},\nYour 6-digit verification code is: ${params.otpCode}\n\nThis code expires in ${expiryMinutes} minutes. Never share this code with anyone.`;
 

@@ -36,11 +36,11 @@ export async function sendOtpViaEmailJs(
   }
 ): Promise<{ sent: boolean; configured: boolean; error?: string }> {
   if (!isEmailJsReady(env)) {
+    console.error('EmailJS configuration missing on Cloudflare Worker runtime bindings.');
     return {
       sent: false,
       configured: false,
-      error:
-        'EmailJS service is not configured on Cloudflare Worker yet. Set EMAILJS_PUBLIC_KEY (and optional EMAILJS_PRIVATE_KEY) using wrangler secret put.',
+      error: 'Email verification service is temporarily unavailable. Please contact the administrator.',
     };
   }
 
@@ -102,19 +102,17 @@ export async function sendOtpViaEmailJs(
 
     if (!res.ok) {
       // Log status only — never log OTP codes, recipient PII, or keys
-      console.error(`EmailJS rejected send request with HTTP ${res.status}`);
       if (res.status === 403) {
-        return {
-          sent: false,
-          configured: true,
-          error:
-            'Email delivery was blocked by EmailJS security settings (HTTP 403). Enable "Allow EmailJS API for non-browser applications" in EmailJS Dashboard → Account → Security or set EMAILJS_PRIVATE_KEY.',
-        };
+        console.error(
+          'EmailJS rejected send request (HTTP 403). Enable non-browser API access or configure EMAILJS_PRIVATE_KEY.'
+        );
+      } else {
+        console.error(`EmailJS rejected send request with HTTP ${res.status}`);
       }
       return {
         sent: false,
         configured: true,
-        error: 'Email sending failed. Please verify EmailJS service, template, and public key configuration.',
+        error: 'Unable to send verification email. Please try again.',
       };
     }
 
@@ -124,7 +122,67 @@ export async function sendOtpViaEmailJs(
     return {
       sent: false,
       configured: true,
-      error: 'Could not reach the email delivery service. Please try again shortly.',
+      error: 'Unable to send verification email. Please try again.',
     };
+  }
+}
+
+/**
+ * Optional non-blocking login notification email sent after a successful password login.
+ * Notification only — never contains an OTP, reset link, or password.
+ */
+export async function sendLoginNotificationViaEmailJs(
+  env: Env,
+  params: {
+    toEmail: string;
+    toName: string;
+    ip: string;
+    loginTimeIso: string;
+  }
+): Promise<boolean> {
+  if (!isEmailJsReady(env)) return false;
+
+  const appName = env.APP_NAME?.trim() || 'Total QMS Audit Management';
+  const recipientName = params.toName?.trim() || 'User';
+  const subject = `${appName} — New Sign-In Notification`;
+  const message = `${appName} — Security Notification\n\nHello ${recipientName},\nA new sign-in to your account occurred at ${params.loginTimeIso} (IP: ${params.ip}).\n\nIf this was you, no action is required. If you did not sign in, please reset your password immediately and contact the administrator.`;
+
+  const body: Record<string, unknown> = {
+    service_id: env.EMAILJS_SERVICE_ID!.trim(),
+    template_id: env.EMAILJS_TEMPLATE_ID!.trim(),
+    user_id: env.EMAILJS_PUBLIC_KEY!.trim(),
+    template_params: {
+      to_email: params.toEmail,
+      email: params.toEmail,
+      to_name: recipientName,
+      user_name: recipientName,
+      otp_code: '',
+      passcode: '',
+      purpose: 'New Sign-In Notification',
+      app_name: appName,
+      from_name: appName,
+      expiry_minutes: '0',
+      subject,
+      message,
+    },
+  };
+  if (isNonPlaceholder(env.EMAILJS_PRIVATE_KEY)) {
+    body.accessToken = env.EMAILJS_PRIVATE_KEY!.trim();
+  }
+
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5_000);
+    const res = await fetch(EMAILJS_ENDPOINT, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    return res.ok;
+  } catch {
+    console.error('Login notification email skipped due to network timeout.');
+    return false;
   }
 }

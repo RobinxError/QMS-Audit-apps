@@ -1,26 +1,16 @@
+import {
+  collection,
+  doc,
+  getDocs,
+  setDoc,
+  updateDoc,
+  deleteDoc,
+  query,
+  where,
+  limit,
+} from 'firebase/firestore';
 import type { QmsJobPosting } from '../types/audit';
-import { buildApiUrl } from './apiBase';
-
-async function apiJson<T = any>(
-  url: string,
-  options: RequestInit = {}
-): Promise<{ ok: boolean; status: number; data: T }> {
-  const res = await fetch(buildApiUrl(url), {
-    ...options,
-    credentials: 'include',
-    headers: {
-      ...(options.body ? { 'Content-Type': 'application/json' } : {}),
-      ...(options.headers || {}),
-    },
-  });
-  let data: any = {};
-  try {
-    data = await res.json();
-  } catch {
-    data = {};
-  }
-  return { ok: res.ok, status: res.status, data };
-}
+import { getFirebaseAuth, getFirebaseDb } from './firebaseClient';
 
 export function isSafeExternalHref(raw: string): boolean {
   try {
@@ -32,8 +22,16 @@ export function isSafeExternalHref(raw: string): boolean {
 }
 
 export async function fetchPublishedJobs(): Promise<QmsJobPosting[]> {
-  const { ok, data } = await apiJson('/api/jobs');
-  return ok && data.success && Array.isArray(data.jobs) ? data.jobs : [];
+  const db = getFirebaseDb();
+  try {
+    const q = query(collection(db, 'qmsJobs'), where('status', '==', 'published'), limit(50));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => d.data() as QmsJobPosting)
+      .sort((a, b) => (b.publishedAt || b.createdAt || '').localeCompare(a.publishedAt || a.createdAt || ''));
+  } catch {
+    return [];
+  }
 }
 
 export async function fetchAdminJobs(): Promise<{
@@ -41,11 +39,20 @@ export async function fetchAdminJobs(): Promise<{
   jobs: QmsJobPosting[];
   error?: string;
 }> {
-  const { ok, data } = await apiJson('/api/super-admin/jobs');
-  if (ok && data.success) {
-    return { success: true, jobs: Array.isArray(data.jobs) ? data.jobs : [] };
+  const db = getFirebaseDb();
+  try {
+    const snap = await getDocs(query(collection(db, 'qmsJobs'), limit(100)));
+    const jobs = snap.docs
+      .map((d) => d.data() as QmsJobPosting)
+      .sort((a, b) => (b.updatedAt || b.createdAt || '').localeCompare(a.updatedAt || a.createdAt || ''));
+    return { success: true, jobs };
+  } catch (err) {
+    return {
+      success: false,
+      jobs: [],
+      error: err instanceof Error ? err.message : 'Could not load job postings.',
+    };
   }
-  return { success: false, jobs: [], error: data.error || 'Could not load job postings.' };
 }
 
 export interface JobFormInput {
@@ -66,11 +73,37 @@ export async function createJobApi(payload: JobFormInput): Promise<{
   job?: QmsJobPosting;
   error?: string;
 }> {
-  const { ok, data } = await apiJson('/api/super-admin/jobs', {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  });
-  return { success: ok && !!data.success, job: data.job, error: data.error };
+  const auth = getFirebaseAuth();
+  const uid = auth.currentUser?.uid;
+  if (!uid) return { success: false, error: 'You must be signed in as Super Admin.' };
+
+  const db = getFirebaseDb();
+  const id = `job-${Date.now()}`;
+  const now = new Date().toISOString();
+  const job: QmsJobPosting = {
+    id,
+    title: payload.title.trim().slice(0, 160),
+    companyName: payload.companyName.trim().slice(0, 160),
+    location: payload.location.trim().slice(0, 160),
+    department: payload.department.trim().slice(0, 120),
+    experience: payload.experience.trim().slice(0, 120),
+    salary: (payload.salary || '').trim().slice(0, 120),
+    deadline: payload.deadline.trim().slice(0, 40),
+    description: payload.description.trim().slice(0, 5000),
+    applyUrl: payload.applyUrl.trim().slice(0, 500),
+    status: payload.status,
+    createdBy: uid,
+    createdByName: auth.currentUser?.displayName || auth.currentUser?.email || 'Super Admin',
+    createdAt: now,
+    updatedAt: now,
+    ...(payload.status === 'published' ? { publishedAt: now } : {}),
+  };
+  try {
+    await setDoc(doc(db, 'qmsJobs', id), job);
+    return { success: true, job };
+  } catch (err) {
+    return { success: false, error: err instanceof Error ? err.message : 'Could not create job posting.' };
+  }
 }
 
 export async function updateJobApi(id: string, payload: Partial<JobFormInput>): Promise<{
@@ -78,11 +111,28 @@ export async function updateJobApi(id: string, payload: Partial<JobFormInput>): 
   job?: QmsJobPosting;
   error?: string;
 }> {
-  const { ok, data } = await apiJson(`/api/super-admin/jobs/${encodeURIComponent(id)}`, {
-    method: 'PUT',
-    body: JSON.stringify(payload),
-  });
-  return { success: ok && !!data.success, job: data.job, error: data.error };
+  const db = getFirebaseDb();
+  const now = new Date().toISOString();
+  try {
+    const patch: Record<string, any> = { updatedAt: now };
+    if (payload.title !== undefined) patch.title = payload.title.trim().slice(0, 160);
+    if (payload.companyName !== undefined) patch.companyName = payload.companyName.trim().slice(0, 160);
+    if (payload.location !== undefined) patch.location = payload.location.trim().slice(0, 160);
+    if (payload.department !== undefined) patch.department = payload.department.trim().slice(0, 120);
+    if (payload.experience !== undefined) patch.experience = payload.experience.trim().slice(0, 120);
+    if (payload.salary !== undefined) patch.salary = payload.salary.trim().slice(0, 120);
+    if (payload.deadline !== undefined) patch.deadline = payload.deadline.trim().slice(0, 40);
+    if (payload.description !== undefined) patch.description = payload.description.trim().slice(0, 5000);
+    if (payload.applyUrl !== undefined) patch.applyUrl = payload.applyUrl.trim().slice(0, 500);
+    if (payload.status !== undefined) {
+      patch.status = payload.status;
+      if (payload.status === 'published') patch.publishedAt = now;
+    }
+    await updateDoc(doc(db, 'qmsJobs', id), patch);
+    return { success: true };
+  } catch (err) {
+    return { success: false, error: err instanceof Error ? err.message : 'Could not update job posting.' };
+  }
 }
 
 export async function setJobStatusApi(
@@ -93,19 +143,18 @@ export async function setJobStatusApi(
   job?: QmsJobPosting;
   error?: string;
 }> {
-  const { ok, data } = await apiJson(`/api/super-admin/jobs/${encodeURIComponent(id)}/status`, {
-    method: 'PUT',
-    body: JSON.stringify({ status }),
-  });
-  return { success: ok && !!data.success, job: data.job, error: data.error };
+  return updateJobApi(id, { status });
 }
 
 export async function deleteJobApi(id: string): Promise<{
   success: boolean;
   error?: string;
 }> {
-  const { ok, data } = await apiJson(`/api/super-admin/jobs/${encodeURIComponent(id)}`, {
-    method: 'DELETE',
-  });
-  return { success: ok && !!data.success, error: data.error };
+  const db = getFirebaseDb();
+  try {
+    await deleteDoc(doc(db, 'qmsJobs', id));
+    return { success: true };
+  } catch (err) {
+    return { success: false, error: err instanceof Error ? err.message : 'Could not delete job posting.' };
+  }
 }

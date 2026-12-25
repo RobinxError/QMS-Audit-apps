@@ -13,7 +13,8 @@ migrations_dir = "migrations"
 [vars]
 APP_NAME = "Total QMS Audit Management"
 # Comma-separated list of authorized HTTPS production origins (no trailing slashes)
-ALLOWED_ORIGINS = "https://qms-audit-apps.pages.dev,http://localhost:3000,http://localhost:5173"
+# Replace or append your custom production domain when connected.
+ALLOWED_ORIGINS = "https://qms-audit-apps.pages.dev"
 EMAILJS_SERVICE_ID = "service_q1hdq8o"
 EMAILJS_TEMPLATE_ID = "template_6hxuh7o"
 EMAILJS_PUBLIC_KEY = "N-CmpmFFFCpOnTuQO"
@@ -23,6 +24,8 @@ OTP_EXPIRY_MINUTES = "15"
 OTP_RESEND_COOLDOWN_SECONDS = "60"
 OTP_MAX_VERIFY_ATTEMPTS = "5"
 OTP_MAX_SENDS_PER_WINDOW = "5"
+# Set to "true" to send an optional non-blocking sign-in notification email (not a login OTP)
+SEND_LOGIN_NOTIFICATION = "false"
 
 # Required Cloudflare Worker Secrets (set with: npx wrangler secret put <NAME>)
 # NEVER put real values in this file or commit them to GitHub:

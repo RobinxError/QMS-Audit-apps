@@ -447,6 +447,7 @@ export interface SecuritySystemStatus {
   smtpConfigured: boolean;
   emailConfigured?: boolean;
   emailService?: 'emailjs' | 'smtp' | 'none';
+  apiUnreachable?: boolean;
   requireAdminApproval: boolean;
   requireEmailVerification: boolean;
   enforceAdmin2FA: boolean;

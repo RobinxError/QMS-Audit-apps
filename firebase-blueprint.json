@@ -1,0 +1,171 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "User Profile",
+      "description": "Authenticated user profile stored in Firestore under users/{uid}. Never contains passwords.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "fullName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "username": { "type": "string", "minLength": 3, "maxLength": 32, "pattern": "^[a-z0-9._-]+$" },
+        "factoryName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "department": { "type": "string", "maxLength": 120 },
+        "designation": { "type": "string", "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "minLength": 5, "maxLength": 160 },
+        "role": { "type": "string", "enum": ["Super Admin", "Manager", "Executive / Officer", "Top Management"] },
+        "requestedRole": { "type": "string", "maxLength": 60 },
+        "status": { "type": "string", "enum": ["Active", "Pending", "Inactive", "Suspended", "Rejected"] },
+        "approvalStatus": { "type": "string", "enum": ["Approved", "Pending", "Rejected"] },
+        "isPrimarySuperAdmin": { "type": "boolean" },
+        "emailVerified": { "type": "boolean" },
+        "assignedFactoryIds": { "type": "array" },
+        "permissionOverrides": { "type": "object" },
+        "statusReason": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "lastLoginAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "fullName", "username", "factoryName", "email", "role", "status", "approvalStatus", "isPrimarySuperAdmin", "emailVerified", "createdAt", "updatedAt"]
+    },
+    "UsernameReservation": {
+      "title": "Username Reservation",
+      "description": "Atomic uniqueness lock mapping lowercase username to owning UID with zero PII (no email or name stored).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "username": { "type": "string", "minLength": 3, "maxLength": 32, "pattern": "^[a-z0-9._-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "username", "createdAt"]
+    },
+    "RoleDefinition": {
+      "title": "Role Definition",
+      "description": "Custom or system RBAC role definition managed exclusively by Super Admin.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 300 },
+        "isSystem": { "type": "boolean" },
+        "isProtected": { "type": "boolean" },
+        "permissions": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "isSystem", "permissions", "createdAt", "updatedAt"]
+    },
+    "FactoryProfile": {
+      "title": "Factory Profile",
+      "description": "User-scoped factory profile and branding details.",
+      "type": "object",
+      "properties": {
+        "ownerUserId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "factoryName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "factoryAddress": { "type": "string", "maxLength": 400 },
+        "contactPerson": { "type": "string", "maxLength": 120 },
+        "contactEmail": { "type": "string", "maxLength": 160 },
+        "contactPhone": { "type": "string", "maxLength": 60 },
+        "department": { "type": "string", "maxLength": 120 },
+        "registrationNumber": { "type": "string", "maxLength": 120 },
+        "headOfQMS": { "type": "string", "maxLength": 120 },
+        "isoCertifications": { "type": "string", "maxLength": 300 },
+        "factoryLogo": { "type": "string", "maxLength": 400000 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUserId", "factoryName", "updatedAt"]
+    },
+    "AuditRecord": {
+      "title": "Audit Record",
+      "description": "User-owned factory audit record and findings snapshot.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUserId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "factoryName": { "type": "string", "maxLength": 160 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUserId", "updatedAt"]
+    },
+    "QmsJobPosting": {
+      "title": "QMS Job Posting",
+      "description": "Published or draft QMS job circular managed by Super Admin.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "companyName": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "location": { "type": "string", "maxLength": 160 },
+        "department": { "type": "string", "maxLength": 120 },
+        "experience": { "type": "string", "maxLength": 120 },
+        "salary": { "type": "string", "maxLength": 120 },
+        "deadline": { "type": "string", "maxLength": 40 },
+        "description": { "type": "string", "maxLength": 5000 },
+        "applyUrl": { "type": "string", "maxLength": 500 },
+        "status": { "type": "string", "enum": ["draft", "published"] },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdByName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "companyName", "status", "createdBy", "createdAt", "updatedAt"]
+    },
+    "SecurityActivityLog": {
+      "title": "Security Activity Log",
+      "description": "Audit log of authentication and administrative events.",
+      "type": "object",
+      "properties": {
+        "actorId": { "type": "string", "maxLength": 128 },
+        "actorUsername": { "type": "string", "maxLength": 120 },
+        "actorRole": { "type": "string", "maxLength": 80 },
+        "action": { "type": "string", "maxLength": 120 },
+        "targetUserId": { "type": "string", "maxLength": 128 },
+        "targetUsername": { "type": "string", "maxLength": 120 },
+        "details": { "type": "string", "maxLength": 500 },
+        "timestamp": { "type": "string", "format": "date-time" }
+      },
+      "required": ["actorUsername", "action", "details", "timestamp"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "UserProfile" },
+      "description": "User profiles keyed by Firebase Auth UID. Strictly self-read/create/update (non-privileged fields only) or Super Admin."
+    },
+    "/usernames/{username}": {
+      "schema": { "$ref": "UsernameReservation" },
+      "description": "Atomic lowercase username uniqueness locks containing only uid and createdAt (no PII, no list queries)."
+    },
+    "/roles/{roleId}": {
+      "schema": { "$ref": "RoleDefinition" },
+      "description": "RBAC role definitions readable by active verified users and writable only by Super Admin."
+    },
+    "/factoryProfiles/{userId}": {
+      "schema": { "$ref": "FactoryProfile" },
+      "description": "Factory profile settings keyed by owning Firebase Auth UID."
+    },
+    "/audits/{auditId}": {
+      "schema": { "$ref": "AuditRecord" },
+      "description": "Factory audit records scoped by ownerUserId or Manager/Super Admin."
+    },
+    "/qmsJobs/{jobId}": {
+      "schema": { "$ref": "QmsJobPosting" },
+      "description": "Job circulars; published entries publicly readable, all mutations restricted to Super Admin."
+    },
+    "/securityLogs/{logId}": {
+      "schema": { "$ref": "SecurityActivityLog" },
+      "description": "Security and activity audit trail readable only by Super Admin."
+    },
+    "/systemConfig/{docId}": {
+      "schema": "object",
+      "description": "System configuration docs (e.g. googleSheetsSync) readable and writable exclusively by Super Admin."
+    },
+    "/admins/{userId}": {
+      "schema": "object",
+      "description": "Trusted admin directory marker docs used by Security Rules; writable only via Firebase Console or Admin SDK."
+    },
+    "/loginRateLimits/{key}": {
+      "schema": "object",
+      "description": "Server-side rate limit counters managed strictly by Cloud Functions (no client access)."
+    }
+  }
+}

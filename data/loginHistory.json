@@ -1,5 +1,25 @@
 [
   {
+    "username": "nonexistent_test_user",
+    "loginType": "standard",
+    "status": "failed",
+    "reason": "User not found",
+    "ip": "127.0.0.1",
+    "userAgent": "curl/7.88.1",
+    "id": "lgn_6bf6fa1a8095",
+    "timestamp": "2026-12-24T09:50:28.662Z"
+  },
+  {
+    "username": "nonexistent",
+    "loginType": "standard",
+    "status": "failed",
+    "reason": "User not found",
+    "ip": "127.0.0.1",
+    "userAgent": "curl/7.88.1",
+    "id": "lgn_c6500a00650c",
+    "timestamp": "2026-12-24T09:47:44.808Z"
+  },
+  {
     "userId": "usr-6e6c52f91833",
     "username": "rbac_test_tmp",
     "email": "rbac.test.tmp@example.com",

@@ -8,7 +8,7 @@ import {
   timingSafeEqualHex,
   verifyPasswordPbkdf2,
 } from './crypto';
-import { isEmailJsReady, sendOtpViaEmailJs } from './emailjs';
+import { isEmailJsReady, sendLoginNotificationViaEmailJs, sendOtpViaEmailJs } from './emailjs';
 import { sendFirebasePasswordResetViaRest, verifyFirebaseIdToken } from './firebase';
 import {
   ALLOWED_ROLES,
@@ -21,7 +21,9 @@ import {
 
 const SESSION_COOKIE = 'sa_session';
 const STANDARD_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const STANDARD_REMEMBER_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const ADMIN_SESSION_TTL_MS = 8 * 60 * 60 * 1000;
+const ADMIN_REMEMBER_TTL_MS = 24 * 60 * 60 * 1000;
 const PRE_AUTH_TTL_MS = 20 * 60 * 1000; // Covers 15-min OTP + buffer
 const LOCKOUT_MAX_ATTEMPTS = 5;
 const LOCKOUT_DURATION_MS = 15 * 60 * 1000;
@@ -378,7 +380,7 @@ async function verifyStoredOtp(
     return {
       valid: false,
       expired: true,
-      error: 'This verification code has expired (15-minute limit). Please request a new one.',
+      error: 'Your verification code has expired. Please request a new code.',
     };
   }
 
@@ -387,7 +389,7 @@ async function verifyStoredOtp(
     return {
       valid: false,
       maxAttemptsReached: true,
-      error: 'Maximum verification attempts exceeded. Please request a new verification code.',
+      error: 'Your verification code has expired. Please request a new code.',
     };
   }
 
@@ -403,8 +405,8 @@ async function verifyStoredOtp(
       maxAttemptsReached: remaining === 0,
       error:
         remaining === 0
-          ? 'Maximum verification attempts reached. This code has been invalidated; please request a new one.'
-          : `Invalid verification code. ${remaining} attempt(s) remaining.`,
+          ? 'Your verification code has expired. Please request a new code.'
+          : 'Invalid verification code. Please try again.',
     };
   }
 
@@ -466,11 +468,18 @@ async function consumePreAuth(env: Env, tokenHash: string): Promise<void> {
 async function issueSession(
   req: Request,
   env: Env,
-  user: DbUserRow
+  user: DbUserRow,
+  rememberMe = false
 ): Promise<Response> {
   const rawToken = `ses_${randomHex(32)}`;
   const tokenHash = await sha256Hex(rawToken);
-  const ttlMs = isSuperAdminRole(user.role) ? ADMIN_SESSION_TTL_MS : STANDARD_SESSION_TTL_MS;
+  const ttlMs = isSuperAdminRole(user.role)
+    ? rememberMe
+      ? ADMIN_REMEMBER_TTL_MS
+      : ADMIN_SESSION_TTL_MS
+    : rememberMe
+    ? STANDARD_REMEMBER_TTL_MS
+    : STANDARD_SESSION_TTL_MS;
   const now = Date.now();
   const expiresAt = now + ttlMs;
   const ip = getClientIp(req);
@@ -778,8 +787,8 @@ export default {
             emailService: mail.configured ? 'emailjs' : 'none',
             smtpConfigured: mail.configured,
             message: mail.sent
-              ? `Account created! A 6-digit verification code (valid for ${getOtpExpiryMinutes(env)} minutes) has been sent to ${maskEmail(email)}. After verifying your email, your account will be submitted for Super Admin approval.`
-              : mail.error || 'Account created, but verification email could not be sent.',
+              ? 'Verification code sent successfully. Please check your email.'
+              : mail.error || 'Unable to send verification email. Please try again.',
           },
           201
         );
@@ -788,7 +797,7 @@ export default {
       // ---------------------------------------------------------
       // VERIFY REGISTRATION EMAIL OTP -> PENDING SUPER ADMIN APPROVAL
       // ---------------------------------------------------------
-      if (pathname === '/api/auth/verify-email-otp' && method === 'POST') {
+      if ((pathname === '/api/auth/verify-email-otp' || pathname === '/api/auth/verify-email') && method === 'POST') {
         const body = await readJson(req);
         const preAuthToken = sanitizeText(body.preAuthToken, 200);
         const code = sanitizeText(body.code, 12);
@@ -834,6 +843,20 @@ export default {
 
         await consumePreAuth(env, pre.tokenHash);
 
+        if (user.approval_status === 'Rejected' || user.status === 'Rejected') {
+          return jsonResponse(
+            req,
+            env,
+            {
+              success: false,
+              error: user.rejection_reason
+                ? `Your registration request was rejected: ${user.rejection_reason}`
+                : 'Your registration request was rejected by a Super Admin.',
+            },
+            403
+          );
+        }
+
         // Keep new self-registered accounts in Pending Approval until Super Admin approves
         if (user.approval_status !== 'Approved') {
           await env.DB.prepare(
@@ -857,7 +880,7 @@ export default {
             approvalPending: true,
             registrationId: user.registration_id || user.id,
             message:
-              'Email verified successfully! Your registration request is now Pending Super Admin Approval. You will be able to sign in once approved.',
+              'Email verified successfully. Your registration has been submitted successfully and is awaiting Super Admin approval.',
           });
         }
 
@@ -867,7 +890,7 @@ export default {
       // ---------------------------------------------------------
       // RESEND REGISTRATION EMAIL OTP
       // ---------------------------------------------------------
-      if (pathname === '/api/auth/resend-email-otp' && method === 'POST') {
+      if ((pathname === '/api/auth/resend-email-otp' || pathname === '/api/auth/resend-otp') && method === 'POST') {
         const body = await readJson(req);
         const pre = await lookupPreAuth(env, sanitizeText(body.preAuthToken, 200), 'email_verify');
         if (!pre) {
@@ -924,7 +947,7 @@ export default {
           maskedEmail: maskEmail(user.email),
           emailConfigured: true,
           emailService: 'emailjs',
-          message: `A new 6-digit verification code (valid for ${getOtpExpiryMinutes(env)} minutes) has been sent to ${maskEmail(user.email)}.`,
+          message: 'Verification code sent successfully. Please check your email.',
         });
       }
 
@@ -935,6 +958,7 @@ export default {
         const body = await readJson(req);
         const identifier = sanitizeText(body.usernameOrEmail, 160).toLowerCase();
         const password = typeof body.password === 'string' ? body.password : '';
+        const rememberMe = Boolean(body.rememberMe);
 
         if (!identifier || !password) {
           return jsonResponse(
@@ -1060,13 +1084,41 @@ export default {
               success: false,
               approvalPending: true,
               error:
-                'Your email is verified, and your account is currently Pending Super Admin Approval. You will be able to sign in once approved.',
+                'Your registration has been submitted successfully and is awaiting Super Admin approval.',
             },
             403
           );
         }
 
-        return issueSession(req, env, user);
+        // Direct login — NO login OTP / NO 2FA / NO Authenticator app required.
+        await env.DB.prepare(
+          `INSERT INTO login_history (id, user_id, username, email, role, login_type, status, reason, ip, user_agent, timestamp)
+           VALUES (?, ?, ?, ?, ?, ?, 'success', 'Authenticated', ?, ?, ?)`
+        )
+          .bind(
+            `lh_${randomHex(6)}`,
+            user.id,
+            user.username,
+            user.email,
+            user.role,
+            isSuperAdminRole(user.role) ? 'admin' : 'standard',
+            ip,
+            sanitizeText(req.headers.get('User-Agent') || 'unknown', 200),
+            new Date().toISOString()
+          )
+          .run();
+
+        // Optional non-blocking login notification email (never blocks sign-in)
+        if ((env as unknown as Record<string, string | undefined>).SEND_LOGIN_NOTIFICATION === 'true') {
+          void sendLoginNotificationViaEmailJs(env, {
+            toEmail: user.email,
+            toName: user.full_name,
+            ip,
+            loginTimeIso: new Date().toISOString(),
+          });
+        }
+
+        return issueSession(req, env, user, rememberMe);
       }
 
       // ---------------------------------------------------------
@@ -1132,7 +1184,7 @@ export default {
       }
 
       // ---------------------------------------------------------
-      // FORGOT PASSWORD (Firebase Auth PASSWORD_RESET + anti-enumeration)
+      // FORGOT PASSWORD (EmailJS 6-digit reset code stored hashed in D1 password_reset_tokens + optional Firebase link)
       // ---------------------------------------------------------
       if (pathname === '/api/auth/forgot-password' && method === 'POST') {
         const body = await readJson(req);
@@ -1152,14 +1204,149 @@ export default {
         }
         await recordOtpSend(env, `${email}:password_reset`);
 
-        // Fire Firebase Authentication's built-in secure password-reset email (never sends passwords)
-        await sendFirebasePasswordResetViaRest(env, email);
+        const secret = getOtpSecret(env);
+        const user = await env.DB.prepare('SELECT * FROM users WHERE LOWER(email) = ? LIMIT 1')
+          .bind(email)
+          .first<DbUserRow>();
+
+        if (user && user.status !== 'Suspended' && secret) {
+          const code = generateSecureOtp6();
+          const salt = randomHex(16);
+          const tokenHash = await hmacSha256Hex(secret, `${salt}:${code}`);
+          const now = Date.now();
+          const expiresAt = now + getOtpExpiryMinutes(env) * 60 * 1000;
+
+          await env.DB.prepare(
+            'UPDATE password_reset_tokens SET used = 1 WHERE LOWER(email) = ? AND used = 0'
+          )
+            .bind(email)
+            .run();
+
+          await env.DB.prepare(
+            `INSERT INTO password_reset_tokens
+              (id, user_id, email, token_hash, salt, expires_at, attempts, max_attempts, used, requested_by_ip, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?)`
+          )
+            .bind(`prt_${randomHex(8)}`, user.id, email, tokenHash, salt, expiresAt, getMaxVerifyAttempts(env), ip, now)
+            .run();
+
+          if (isEmailJsReady(env)) {
+            await sendOtpViaEmailJs(env, {
+              toEmail: user.email,
+              toName: user.full_name,
+              code,
+              purpose: 'password_reset',
+              expiryMinutes: getOtpExpiryMinutes(env),
+            });
+          } else {
+            await sendFirebasePasswordResetViaRest(env, email);
+          }
+        }
 
         return jsonResponse(req, env, {
           success: true,
+          emailConfigured: isEmailJsReady(env),
+          smtpConfigured: isEmailJsReady(env),
           maskedEmail: maskEmail(email),
           message:
-            'If an active account matches that email, a secure password-reset link has been sent. Please check your inbox and spam folder.',
+            'If an active account matches that email, a 6-digit password reset code has been sent.',
+        });
+      }
+
+      // ---------------------------------------------------------
+      // RESET PASSWORD (verifies hashed token in password_reset_tokens, updates D1 password, revokes all old sessions)
+      // ---------------------------------------------------------
+      if ((pathname === '/api/auth/reset-password' || pathname === '/api/auth/reset-password-otp') && method === 'POST') {
+        const body = await readJson(req);
+        const email = sanitizeText(body.email, 160).toLowerCase();
+        const code = sanitizeText(body.code || body.token, 12);
+        const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
+
+        if (!isValidEmail(email)) {
+          return jsonResponse(req, env, { success: false, error: 'Please enter a valid email address.' }, 400);
+        }
+        const pwErr = validatePassword(newPassword);
+        if (pwErr) {
+          return jsonResponse(req, env, { success: false, error: pwErr }, 400);
+        }
+        const secret = getOtpSecret(env);
+        if (!secret) {
+          return jsonResponse(req, env, { success: false, error: 'Password reset service is temporarily unavailable.' }, 503);
+        }
+
+        const record = await env.DB.prepare(
+          'SELECT * FROM password_reset_tokens WHERE LOWER(email) = ? AND used = 0 ORDER BY created_at DESC LIMIT 1'
+        )
+          .bind(email)
+          .first<{
+            id: string;
+            user_id: string;
+            token_hash: string;
+            salt: string;
+            expires_at: number;
+            attempts: number;
+            max_attempts: number;
+          }>();
+
+        if (!record || Date.now() > record.expires_at || record.attempts >= record.max_attempts) {
+          if (record) {
+            await env.DB.prepare('UPDATE password_reset_tokens SET used = 1 WHERE id = ?').bind(record.id).run();
+          }
+          return jsonResponse(
+            req,
+            env,
+            { success: false, expired: true, error: 'Your verification code has expired. Please request a new code.' },
+            400
+          );
+        }
+
+        const computed = await hmacSha256Hex(secret, `${record.salt}:${code}`);
+        if (!timingSafeEqualHex(computed, record.token_hash)) {
+          const nextAttempts = record.attempts + 1;
+          const remaining = Math.max(0, record.max_attempts - nextAttempts);
+          await env.DB.prepare('UPDATE password_reset_tokens SET attempts = ?, used = ? WHERE id = ?')
+            .bind(nextAttempts, remaining === 0 ? 1 : 0, record.id)
+            .run();
+          return jsonResponse(
+            req,
+            env,
+            {
+              success: false,
+              error:
+                remaining === 0
+                  ? 'Your verification code has expired. Please request a new code.'
+                  : 'Invalid verification code. Please try again.',
+            },
+            400
+          );
+        }
+
+        const consume = await env.DB.prepare('UPDATE password_reset_tokens SET used = 1 WHERE id = ? AND used = 0')
+          .bind(record.id)
+          .run();
+        if (!consume.meta.changes) {
+          return jsonResponse(
+            req,
+            env,
+            { success: false, expired: true, error: 'Your verification code has expired. Please request a new code.' },
+            400
+          );
+        }
+
+        const { hash, salt, algorithm } = await hashPasswordPbkdf2(newPassword);
+        await env.DB.prepare(
+          'UPDATE users SET password_hash = ?, salt = ?, hash_algorithm = ?, failed_login_attempts = 0, locked_until = NULL, updated_at = ? WHERE id = ?'
+        )
+          .bind(hash, salt, algorithm, new Date().toISOString(), record.user_id)
+          .run();
+
+        // Invalidate ALL existing sessions for this user after password reset
+        await env.DB.prepare('DELETE FROM sessions WHERE user_id = ?').bind(record.user_id).run();
+        await logSecurityEvent(env, null, 'password_reset_completed', 'Password reset via verified email code; all prior sessions revoked.', ip, record.user_id);
+
+        return jsonResponse(req, env, {
+          success: true,
+          message: 'Password updated successfully. Please sign in with your new password.',
         });
       }
 
@@ -1326,9 +1513,27 @@ export default {
 
         if (pathname === '/api/super-admin/users' && method === 'GET') {
           const res = await env.DB.prepare('SELECT * FROM users ORDER BY created_at DESC LIMIT 500').all<DbUserRow>();
+          const searchQ = (url.searchParams.get('search') || '').trim().toLowerCase();
+          const roleQ = (url.searchParams.get('role') || '').trim();
+          const statusQ = (url.searchParams.get('status') || '').trim();
+          const approvalQ = (url.searchParams.get('approval') || '').trim();
+          const filtered = (res.results || [])
+            .map(rowToClientUser)
+            .filter((u: ReturnType<typeof rowToClientUser>) => {
+              if (roleQ && roleQ !== 'all' && u.role !== roleQ) return false;
+              if (statusQ && statusQ !== 'all' && u.status !== statusQ) return false;
+              if (approvalQ && approvalQ !== 'all' && u.approvalStatus !== approvalQ) return false;
+              if (
+                searchQ &&
+                !`${u.fullName} ${u.username} ${u.email} ${u.requestedFactoryName}`.toLowerCase().includes(searchQ)
+              ) {
+                return false;
+              }
+              return true;
+            });
           return jsonResponse(req, env, {
             success: true,
-            users: (res.results || []).map(rowToClientUser),
+            users: filtered,
           });
         }
 
@@ -1346,8 +1551,13 @@ export default {
           )
             .bind(role, sess.user.full_name, nowIso, nowIso, targetId)
             .run();
+          const updated = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(targetId).first<DbUserRow>();
           await logSecurityEvent(env, sess.user, 'user_approved', `Approved user with role ${role}.`, ip, targetId);
-          return jsonResponse(req, env, { success: true, message: 'User approved and activated.' });
+          return jsonResponse(req, env, {
+            success: true,
+            user: updated ? rowToClientUser(updated) : undefined,
+            message: 'User approved and activated.',
+          });
         }
 
         const rejectMatch = pathname.match(/^\/api\/super-admin\/users\/([^/]+)\/reject$/);
@@ -1362,12 +1572,49 @@ export default {
             .bind(reason, sess.user.full_name, nowIso, nowIso, targetId)
             .run();
           await env.DB.prepare('DELETE FROM sessions WHERE user_id = ?').bind(targetId).run();
+          const updated = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(targetId).first<DbUserRow>();
           await logSecurityEvent(env, sess.user, 'user_rejected', `Rejected registration request.`, ip, targetId);
-          return jsonResponse(req, env, { success: true, message: 'Registration request rejected.' });
+          return jsonResponse(req, env, {
+            success: true,
+            user: updated ? rowToClientUser(updated) : undefined,
+            message: 'Registration request rejected.',
+          });
+        }
+
+        const roleMatch = pathname.match(/^\/api\/super-admin\/users\/([^/]+)\/role$/);
+        if (roleMatch && (method === 'PUT' || method === 'POST')) {
+          const targetId = decodeURIComponent(roleMatch[1]);
+          const body = await readJson(req);
+          const role = sanitizeText(body.role, 60);
+          if (!(ALLOWED_ROLES as readonly string[]).includes(role) || isSuperAdminRole(role)) {
+            return jsonResponse(
+              req,
+              env,
+              { success: false, error: 'Select a valid non-Super Admin role (Manager, Executive / Officer, or Top Management).' },
+              400
+            );
+          }
+          const target = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(targetId).first<DbUserRow>();
+          if (!target) {
+            return jsonResponse(req, env, { success: false, error: 'User not found.' }, 404);
+          }
+          if (target.is_primary_super_admin) {
+            return jsonResponse(req, env, { success: false, error: 'Primary Super Admin role cannot be modified.' }, 403);
+          }
+          await env.DB.prepare('UPDATE users SET role = ?, updated_at = ? WHERE id = ? AND is_primary_super_admin = 0')
+            .bind(role, new Date().toISOString(), targetId)
+            .run();
+          const updated = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(targetId).first<DbUserRow>();
+          await logSecurityEvent(env, sess.user, 'user_role_changed', `Changed role to ${role}.`, ip, targetId, target.username);
+          return jsonResponse(req, env, {
+            success: true,
+            user: updated ? rowToClientUser(updated) : undefined,
+            message: `User role updated to ${role}.`,
+          });
         }
 
         const statusMatch = pathname.match(/^\/api\/super-admin\/users\/([^/]+)\/status$/);
-        if (statusMatch && method === 'POST') {
+        if (statusMatch && (method === 'PUT' || method === 'POST')) {
           const targetId = decodeURIComponent(statusMatch[1]);
           const body = await readJson(req);
           const nextStatus = sanitizeText(body.status, 30);
@@ -1382,8 +1629,13 @@ export default {
           if (nextStatus !== 'Active') {
             await env.DB.prepare('DELETE FROM sessions WHERE user_id = ?').bind(targetId).run();
           }
+          const updated = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(targetId).first<DbUserRow>();
           await logSecurityEvent(env, sess.user, 'user_status_changed', `Set status to ${nextStatus}.`, ip, targetId);
-          return jsonResponse(req, env, { success: true, message: `User status updated to ${nextStatus}.` });
+          return jsonResponse(req, env, {
+            success: true,
+            user: updated ? rowToClientUser(updated) : undefined,
+            message: `User status updated to ${nextStatus}.`,
+          });
         }
       }
 

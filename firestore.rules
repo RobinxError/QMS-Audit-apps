@@ -3,128 +3,497 @@ service cloud.firestore {
   match /databases/{database}/documents {
 
     // -------------------------------------------------------------
-    // HELPER FUNCTIONS (Zero-Trust Role & Status Checks)
+    // 1. GLOBAL SAFETY NET (Default Deny Everything)
     // -------------------------------------------------------------
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------
+    // 2. HARDENED PRIMITIVE HELPERS
+    // -------------------------------------------------------------
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
     function isSignedIn() {
       return request.auth != null && request.auth.uid != null;
     }
 
-    function currentUserPath() {
-      return /databases/$(database)/documents/users/$(request.auth.uid);
+    function isEmailVerifiedToken() {
+      return isSignedIn() && request.auth.token.email_verified == true;
     }
 
-    function currentUserData() {
-      return get(currentUserPath()).data;
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
-    function hasUserProfile() {
-      return isSignedIn() && exists(currentUserPath());
+    function isValidUsername(username) {
+      return username is string
+        && username.size() >= 3
+        && username.size() <= 32
+        && username.matches('^[a-z0-9._-]+$');
     }
 
-    function isActiveApprovedUser() {
-      return hasUserProfile()
-        && currentUserData().emailVerified == true
-        && currentUserData().approvalStatus == 'Approved'
-        && currentUserData().status == 'Active';
-    }
-
-    function isPrimarySuperAdmin() {
-      return isActiveApprovedUser()
-        && currentUserData().role == 'Super Admin'
-        && currentUserData().isPrimarySuperAdmin == true;
-    }
-
-    function isManagerOrAbove() {
-      return isActiveApprovedUser()
-        && currentUserData().role in ['Super Admin', 'Manager'];
+    function isValidEmailString(email) {
+      return email is string
+        && email.size() >= 5
+        && email.size() <= 160
+        && email.matches('^[^\\s@]+@[^\\s@]+\\.[^\\s@]{2,}$');
     }
 
     function isValidPublicRole(role) {
       return role in ['Manager', 'Executive / Officer', 'Top Management'];
     }
 
+    function isValidAnyRole(role) {
+      return role in ['Super Admin', 'Manager', 'Executive / Officer', 'Top Management'];
+    }
+
+    function isValidStatus(status) {
+      return status in ['Active', 'Pending', 'Inactive', 'Suspended', 'Rejected'];
+    }
+
+    function isValidApprovalStatus(status) {
+      return status in ['Approved', 'Pending', 'Rejected'];
+    }
+
+    function isBootstrappedAdminEmail() {
+      return isEmailVerifiedToken()
+        && request.auth.token.email != null
+        && request.auth.token.email.lower() == 'robin.hossain.ok@gmail.com';
+    }
+
+    function isAdminDocMember() {
+      return isEmailVerifiedToken()
+        && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    function currentUserPath() {
+      return /databases/$(database)/documents/users/$(request.auth.uid);
+    }
+
+    function isSuperAdmin() {
+      return isBootstrappedAdminEmail()
+        || isAdminDocMember()
+        || (
+          isEmailVerifiedToken()
+          && exists(currentUserPath())
+          && get(currentUserPath()).data.role == 'Super Admin'
+          && get(currentUserPath()).data.isPrimarySuperAdmin == true
+          && get(currentUserPath()).data.status == 'Active'
+          && get(currentUserPath()).data.approvalStatus == 'Approved'
+        );
+    }
+
+    function isActiveApprovedUser() {
+      return isSuperAdmin()
+        || (
+          isEmailVerifiedToken()
+          && exists(currentUserPath())
+          && get(currentUserPath()).data.status == 'Active'
+          && get(currentUserPath()).data.approvalStatus == 'Approved'
+          && get(currentUserPath()).data.emailVerified == true
+        );
+    }
+
+    function isManagerOrAbove() {
+      return isSuperAdmin()
+        || (
+          isActiveApprovedUser()
+          && get(currentUserPath()).data.role in ['Super Admin', 'Manager']
+        );
+    }
+
     // -------------------------------------------------------------
-    // USERS COLLECTION (Strict Self-Profile & Privilege Isolation)
+    // 3. VALIDATION BLUEPRINTS (Anti-Update-Gap Helpers)
+    // -------------------------------------------------------------
+    function isValidOptionalString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'fullName',
+          'username',
+          'factoryName',
+          'email',
+          'role',
+          'status',
+          'approvalStatus',
+          'isPrimarySuperAdmin',
+          'emailVerified',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'fullName',
+          'username',
+          'factoryName',
+          'department',
+          'designation',
+          'email',
+          'role',
+          'requestedRole',
+          'status',
+          'approvalStatus',
+          'isPrimarySuperAdmin',
+          'emailVerified',
+          'assignedFactoryIds',
+          'permissionOverrides',
+          'statusReason',
+          'createdAt',
+          'updatedAt',
+          'lastLoginAt'
+        ])
+        && data.uid is string && data.uid == userId && data.uid.size() <= 128
+        && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120
+        && isValidUsername(data.username)
+        && data.factoryName is string && data.factoryName.size() >= 1 && data.factoryName.size() <= 160
+        && isValidOptionalString(data, 'department', 120)
+        && isValidOptionalString(data, 'designation', 120)
+        && isValidOptionalString(data, 'requestedRole', 60)
+        && isValidOptionalString(data, 'statusReason', 300)
+        && isValidEmailString(data.email)
+        && data.role is string && isValidAnyRole(data.role)
+        && data.status is string && isValidStatus(data.status)
+        && data.approvalStatus is string && isValidApprovalStatus(data.approvalStatus)
+        && data.isPrimarySuperAdmin is bool
+        && data.emailVerified is bool
+        && (!( 'assignedFactoryIds' in data) || (data.assignedFactoryIds is list && data.assignedFactoryIds.size() <= 20))
+        && (!( 'permissionOverrides' in data) || data.permissionOverrides is map)
+        && data.createdAt is string && data.createdAt.size() <= 64
+        && data.updatedAt is string && data.updatedAt.size() <= 64
+        && isValidOptionalString(data, 'lastLoginAt', 64);
+    }
+
+    function isValidUsernameReservation(data, username) {
+      return data.keys().hasAll(['uid', 'username', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'username', 'createdAt'])
+        && data.uid is string && data.uid == request.auth.uid && data.uid.size() <= 128
+        && data.username is string && data.username == username
+        && data.createdAt is string && data.createdAt.size() <= 64;
+    }
+
+    function isValidRoleDoc(data, roleId) {
+      return data.keys().hasAll(['id', 'name', 'isSystem', 'permissions', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'name', 'description', 'isSystem', 'isProtected', 'permissions', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == roleId
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 80
+        && isValidOptionalString(data, 'description', 300)
+        && data.isSystem is bool
+        && (!( 'isProtected' in data) || data.isProtected is bool)
+        && data.permissions is map
+        && data.createdAt is string && data.createdAt.size() <= 64
+        && data.updatedAt is string && data.updatedAt.size() <= 64;
+    }
+
+    function isValidFactoryProfile(data, ownerId) {
+      return data.keys().hasAll(['ownerUserId', 'factoryName', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerUserId',
+          'factoryName',
+          'companyName',
+          'factoryLogo',
+          'factoryAddress',
+          'contactPerson',
+          'contactEmail',
+          'contactPhone',
+          'department',
+          'additionalInfo',
+          'registrationNumber',
+          'taxIdOrTin',
+          'website',
+          'headOfQMS',
+          'generalManager',
+          'tagline',
+          'establishedYear',
+          'totalWorkforce',
+          'isoCertifications',
+          'demoModeEnabled',
+          'updatedAt'
+        ])
+        && data.ownerUserId is string && data.ownerUserId == ownerId && data.ownerUserId.size() <= 128
+        && data.factoryName is string && data.factoryName.size() >= 1 && data.factoryName.size() <= 160
+        && isValidOptionalString(data, 'companyName', 160)
+        && isValidOptionalString(data, 'factoryLogo', 400000)
+        && isValidOptionalString(data, 'factoryAddress', 400)
+        && isValidOptionalString(data, 'contactPerson', 120)
+        && isValidOptionalString(data, 'contactEmail', 160)
+        && isValidOptionalString(data, 'contactPhone', 60)
+        && isValidOptionalString(data, 'department', 120)
+        && isValidOptionalString(data, 'additionalInfo', 1000)
+        && isValidOptionalString(data, 'registrationNumber', 120)
+        && isValidOptionalString(data, 'taxIdOrTin', 120)
+        && isValidOptionalString(data, 'website', 240)
+        && isValidOptionalString(data, 'headOfQMS', 120)
+        && isValidOptionalString(data, 'generalManager', 120)
+        && isValidOptionalString(data, 'tagline', 200)
+        && isValidOptionalString(data, 'establishedYear', 20)
+        && isValidOptionalString(data, 'totalWorkforce', 40)
+        && isValidOptionalString(data, 'isoCertifications', 300)
+        && (!( 'demoModeEnabled' in data) || data.demoModeEnabled is bool)
+        && data.updatedAt is string && data.updatedAt.size() <= 64;
+    }
+
+    function isValidAuditRecord(data, auditId) {
+      return data.keys().hasAll(['id', 'ownerUserId', 'updatedAt'])
+        && data.id is string && data.id == auditId && data.id.size() <= 128
+        && data.ownerUserId is string && data.ownerUserId.size() >= 1 && data.ownerUserId.size() <= 128
+        && isValidOptionalString(data, 'factoryName', 160)
+        && data.updatedAt is string && data.updatedAt.size() <= 64;
+    }
+
+    function isValidJobPosting(data, jobId) {
+      return data.keys().hasAll(['id', 'title', 'companyName', 'status', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id',
+          'title',
+          'companyName',
+          'location',
+          'department',
+          'experience',
+          'salary',
+          'deadline',
+          'description',
+          'applyUrl',
+          'status',
+          'createdBy',
+          'createdByName',
+          'createdAt',
+          'updatedAt',
+          'publishedAt'
+        ])
+        && data.id is string && data.id == jobId
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 160
+        && data.companyName is string && data.companyName.size() >= 2 && data.companyName.size() <= 160
+        && isValidOptionalString(data, 'location', 160)
+        && isValidOptionalString(data, 'department', 120)
+        && isValidOptionalString(data, 'experience', 120)
+        && isValidOptionalString(data, 'salary', 120)
+        && isValidOptionalString(data, 'deadline', 40)
+        && isValidOptionalString(data, 'description', 5000)
+        && isValidOptionalString(data, 'applyUrl', 500)
+        && data.status in ['draft', 'published']
+        && data.createdBy is string && data.createdBy.size() <= 128
+        && isValidOptionalString(data, 'createdByName', 120)
+        && data.createdAt is string && data.createdAt.size() <= 64
+        && data.updatedAt is string && data.updatedAt.size() <= 64
+        && isValidOptionalString(data, 'publishedAt', 64);
+    }
+
+    function isValidSecurityLog(data) {
+      return data.keys().hasAll(['actorUsername', 'action', 'details', 'timestamp'])
+        && data.keys().hasOnly(['id', 'actorId', 'actorUsername', 'actorRole', 'action', 'targetUserId', 'targetUsername', 'details', 'ip', 'timestamp'])
+        && isValidOptionalString(data, 'id', 128)
+        && isValidOptionalString(data, 'actorId', 128)
+        && data.actorUsername is string && data.actorUsername.size() <= 120
+        && isValidOptionalString(data, 'actorRole', 80)
+        && data.action is string && data.action.size() <= 120
+        && isValidOptionalString(data, 'targetUserId', 128)
+        && isValidOptionalString(data, 'targetUsername', 120)
+        && data.details is string && data.details.size() <= 500
+        && isValidOptionalString(data, 'ip', 80)
+        && data.timestamp is string && data.timestamp.size() <= 64;
+    }
+
+    // -------------------------------------------------------------
+    // 4. USERS COLLECTION (Strict Self-Profile & RBAC Isolation)
     // -------------------------------------------------------------
     match /users/{userId} {
-      // Users can read only their own profile; Primary Super Admin can read all
-      allow get: if isSignedIn() && (request.auth.uid == userId || isPrimarySuperAdmin());
-      allow list: if isPrimarySuperAdmin();
+      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isSuperAdmin());
+      allow list: if isSuperAdmin();
 
-      // Self-registration cannot grant Super Admin, approval, or active status directly
+      // Standard self-registration: NO self-assigned admin privileges or pre-approval
       allow create: if isSignedIn()
+        && isValidId(userId)
         && request.auth.uid == userId
-        && request.resource.data.role is string
-        && isValidPublicRole(request.resource.data.role)
-        && request.resource.data.isPrimarySuperAdmin == false
-        && request.resource.data.approvalStatus == 'Pending'
-        && request.resource.data.status == 'Pending'
-        && request.resource.data.emailVerified == false;
-
-      // Users may only update non-privileged display fields; role/status/approval locked to Super Admin
-      allow update: if isPrimarySuperAdmin()
-        || (
-          isSignedIn()
-          && request.auth.uid == userId
-          && request.resource.data.role == resource.data.role
-          && request.resource.data.isPrimarySuperAdmin == resource.data.isPrimarySuperAdmin
-          && request.resource.data.approvalStatus == resource.data.approvalStatus
-          && request.resource.data.status == resource.data.status
-          && request.resource.data.emailVerified == resource.data.emailVerified
-          && request.resource.data.email == resource.data.email
+        && isValidUserProfile(incoming(), userId)
+        && request.auth.token.email != null
+        && incoming().email.lower() == request.auth.token.email.lower()
+        && (
+          (
+            isValidPublicRole(incoming().role)
+            && incoming().isPrimarySuperAdmin == false
+            && incoming().status == 'Pending'
+            && incoming().approvalStatus == 'Pending'
+            && incoming().emailVerified == false
+          )
+          || (
+            isBootstrappedAdminEmail()
+            && incoming().role == 'Super Admin'
+            && incoming().isPrimarySuperAdmin == true
+            && incoming().status == 'Active'
+            && incoming().approvalStatus == 'Approved'
+            && incoming().emailVerified == true
+          )
         );
 
-      allow delete: if isPrimarySuperAdmin() && resource.data.isPrimarySuperAdmin != true;
+      // Action-based update: Super Admin manages roles/status; Users edit only safe fields or sync verified token
+      allow update: if isSignedIn()
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && (
+          isSuperAdmin()
+          || (
+            request.auth.uid == userId
+            && incoming().role == existing().role
+            && incoming().isPrimarySuperAdmin == existing().isPrimarySuperAdmin
+            && incoming().status == existing().status
+            && incoming().approvalStatus == existing().approvalStatus
+            && incoming().email == existing().email
+            && incoming().username == existing().username
+            && (
+              (
+                incoming().emailVerified == existing().emailVerified
+                && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'factoryName', 'department', 'designation', 'updatedAt', 'lastLoginAt'])
+              )
+              || (
+                isEmailVerifiedToken()
+                && incoming().emailVerified == true
+                && incoming().diff(existing()).affectedKeys().hasOnly(['emailVerified', 'updatedAt', 'lastLoginAt'])
+              )
+            )
+          )
+        );
+
+      allow delete: if isSuperAdmin() && isValidId(userId) && existing().isPrimarySuperAdmin != true;
     }
 
     // -------------------------------------------------------------
-    // ROLES COLLECTION (Read by active users, write by Super Admin)
+    // 5. USERNAMES COLLECTION (Atomic Uniqueness Lock, Zero PII)
+    // -------------------------------------------------------------
+    match /usernames/{username} {
+      // No unauthenticated reads and NEVER allow list (prevents account enumeration)
+      allow get: if isSignedIn() && isValidUsername(username);
+      allow list: if false;
+
+      allow create: if isSignedIn()
+        && isValidUsername(username)
+        && isValidUsernameReservation(incoming(), username)
+        && !exists(/databases/$(database)/documents/usernames/$(username));
+
+      allow update: if false;
+      allow delete: if isSignedIn()
+        && isValidUsername(username)
+        && (isSuperAdmin() || existing().uid == request.auth.uid);
+    }
+
+    // -------------------------------------------------------------
+    // 6. ADMINS DIRECTORY (Read-only marker; Console / Admin SDK writes)
+    // -------------------------------------------------------------
+    match /admins/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow list, create, update, delete: if false;
+    }
+
+    // -------------------------------------------------------------
+    // 7. ROLES COLLECTION
     // -------------------------------------------------------------
     match /roles/{roleId} {
-      allow read: if isActiveApprovedUser();
-      allow write: if isPrimarySuperAdmin();
+      allow get: if isActiveApprovedUser() && isValidId(roleId);
+      allow list: if isActiveApprovedUser();
+      allow create: if isSuperAdmin() && isValidId(roleId) && isValidRoleDoc(incoming(), roleId);
+      allow update: if isSuperAdmin()
+        && isValidId(roleId)
+        && isValidRoleDoc(incoming(), roleId)
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt;
+      allow delete: if isSuperAdmin() && isValidId(roleId) && existing().isProtected != true;
     }
 
     // -------------------------------------------------------------
-    // FACTORY PROFILES (Owner-scoped or Primary Super Admin)
+    // 8. FACTORY PROFILES (Owner-scoped or Super Admin)
     // -------------------------------------------------------------
-    match /factoryProfiles/{profileId} {
-      allow read: if isActiveApprovedUser()
-        && (resource.data.ownerUserId == request.auth.uid || isPrimarySuperAdmin());
+    match /factoryProfiles/{userId} {
+      allow get: if isActiveApprovedUser() && isValidId(userId) && (request.auth.uid == userId || isSuperAdmin());
+      allow list: if isSuperAdmin();
       allow create: if isActiveApprovedUser()
-        && request.resource.data.ownerUserId == request.auth.uid;
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidFactoryProfile(incoming(), userId);
       allow update: if isActiveApprovedUser()
-        && (resource.data.ownerUserId == request.auth.uid || isPrimarySuperAdmin())
-        && request.resource.data.ownerUserId == resource.data.ownerUserId;
-      allow delete: if isPrimarySuperAdmin();
+        && isValidId(userId)
+        && (request.auth.uid == userId || isSuperAdmin())
+        && isValidFactoryProfile(incoming(), existing().ownerUserId)
+        && incoming().ownerUserId == existing().ownerUserId;
+      allow delete: if isSuperAdmin() && isValidId(userId);
     }
 
     // -------------------------------------------------------------
-    // AUDIT RECORDS (Active users within ownership / role rules)
+    // 9. AUDIT RECORDS (Owner-scoped or Manager / Super Admin)
     // -------------------------------------------------------------
     match /audits/{auditId} {
-      allow read: if isActiveApprovedUser()
-        && (resource.data.ownerUserId == request.auth.uid || isManagerOrAbove() || isPrimarySuperAdmin());
+      allow get: if isActiveApprovedUser()
+        && isValidId(auditId)
+        && (existing().ownerUserId == request.auth.uid || isManagerOrAbove());
+      allow list: if isActiveApprovedUser()
+        && (resource.data.ownerUserId == request.auth.uid || isManagerOrAbove());
       allow create: if isActiveApprovedUser()
-        && request.resource.data.ownerUserId == request.auth.uid;
+        && isValidId(auditId)
+        && isValidAuditRecord(incoming(), auditId)
+        && incoming().ownerUserId == request.auth.uid;
       allow update: if isActiveApprovedUser()
-        && (resource.data.ownerUserId == request.auth.uid || isManagerOrAbove() || isPrimarySuperAdmin())
-        && request.resource.data.ownerUserId == resource.data.ownerUserId;
-      allow delete: if isManagerOrAbove() || isPrimarySuperAdmin();
+        && isValidId(auditId)
+        && isValidAuditRecord(incoming(), auditId)
+        && (existing().ownerUserId == request.auth.uid || isManagerOrAbove())
+        && incoming().ownerUserId == existing().ownerUserId;
+      allow delete: if isManagerOrAbove() && isValidId(auditId);
     }
 
     // -------------------------------------------------------------
-    // QMS JOBS (Public read for published only; Super Admin write)
+    // 10. QMS JOBS (Published jobs public; mutations Super Admin only)
     // -------------------------------------------------------------
     match /qmsJobs/{jobId} {
-      allow read: if resource.data.status == 'published' || isPrimarySuperAdmin();
-      allow create, update, delete: if isPrimarySuperAdmin();
+      allow get: if isValidId(jobId) && (existing().status == 'published' || isSuperAdmin());
+      allow list: if resource.data.status == 'published' || isSuperAdmin();
+      allow create: if isSuperAdmin()
+        && isValidId(jobId)
+        && isValidJobPosting(incoming(), jobId)
+        && incoming().createdBy == request.auth.uid;
+      allow update: if isSuperAdmin()
+        && isValidId(jobId)
+        && isValidJobPosting(incoming(), jobId)
+        && incoming().id == existing().id
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt;
+      allow delete: if isSuperAdmin() && isValidId(jobId);
     }
 
     // -------------------------------------------------------------
-    // DEFAULT DENY CATCH-ALL
+    // 11. SECURITY LOGS (Super Admin read; authenticated self-event append)
     // -------------------------------------------------------------
-    match /{document=**} {
+    match /securityLogs/{logId} {
+      allow get: if isSuperAdmin() && isValidId(logId);
+      allow list: if isSuperAdmin();
+      allow create: if isSignedIn()
+        && isValidId(logId)
+        && isValidSecurityLog(incoming())
+        && (!('actorId' in incoming()) || incoming().actorId == request.auth.uid);
+      allow update, delete: if false;
+    }
+
+    // -------------------------------------------------------------
+    // 12. SYSTEM CONFIG (Super Admin only)
+    // -------------------------------------------------------------
+    match /systemConfig/{docId} {
+      allow get, list: if isSuperAdmin();
+      allow create, update: if isSuperAdmin() && isValidId(docId);
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------
+    // 13. LOGIN RATE LIMITS (Cloud Functions / Admin SDK only)
+    // -------------------------------------------------------------
+    match /loginRateLimits/{key} {
       allow read, write: if false;
     }
   }

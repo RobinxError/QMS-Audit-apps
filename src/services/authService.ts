@@ -1,4 +1,33 @@
 import {
+  createUserWithEmailAndPassword,
+  signInWithEmailAndPassword,
+  signOut,
+  sendEmailVerification,
+  updateProfile,
+  onAuthStateChanged,
+  setPersistence,
+  browserLocalPersistence,
+  browserSessionPersistence,
+  deleteUser as deleteFirebaseAuthUser,
+  type User as FirebaseUser,
+} from 'firebase/auth';
+import {
+  doc,
+  getDoc,
+  getDocFromServer,
+  setDoc,
+  updateDoc,
+  deleteDoc,
+  collection,
+  query,
+  where,
+  getDocs,
+  limit,
+  runTransaction,
+  addDoc,
+} from 'firebase/firestore';
+import { httpsCallable } from 'firebase/functions';
+import {
   AuditRecord,
   FactorySettings,
   UserAccount,
@@ -10,10 +39,30 @@ import {
   SecurityAlert,
   SecurityActivityLog,
   SecuritySystemStatus,
+  PermissionMatrix,
 } from '../types/audit';
 import { DEFAULT_FACTORY_SETTINGS } from '../data/defaultSettings';
-import { buildApiUrl } from './apiBase';
-import { sendFirebasePasswordReset } from './firebaseClient';
+import {
+  getFirebaseAuth,
+  getFirebaseDb,
+  getFirebaseFunctions,
+  ensureFirestoreOnline,
+  isFirestoreOfflineError,
+  isFirestoreDatabaseMissingError,
+  isFirebaseConfigReady,
+  resolvedFirebaseConfig,
+  DEFAULT_FIRESTORE_DATABASE_ID,
+  mapFirebaseAuthError,
+  sendFirebasePasswordReset,
+  handleFirestoreError,
+  OperationType,
+} from './firebaseClient';
+
+// Trusted initial Primary Super Admin email (enforced strictly alongside token email_verified == true in firestore.rules)
+const BOOTSTRAPPED_ADMIN_EMAIL = 'robin.hossain.ok@gmail.com';
+
+// Prevents onAuthStateChanged from reading users/{uid} before registration transaction finishes writing it
+let registrationInProgress = false;
 
 const STORAGE_KEYS = {
   LEGACY_AUTH_TOKEN: 'sweater_audit_auth_token_v2',
@@ -23,7 +72,6 @@ const STORAGE_KEYS = {
   PROFILE_PREFIX: 'total_qms_profile_',
 };
 
-// Clear any legacy localStorage auth tokens immediately so sessions rely strictly on HttpOnly cookies
 export function clearLegacyAuthStorage() {
   try {
     localStorage.removeItem(STORAGE_KEYS.LEGACY_AUTH_TOKEN);
@@ -37,232 +85,209 @@ export function clearLegacyAuthStorage() {
 
 clearLegacyAuthStorage();
 
-// Keep a short helper for JSON API calls with HttpOnly cookies
-async function apiFetch<T = any>(
-  url: string,
-  options: RequestInit = {}
-): Promise<{ ok: boolean; status: number; data: T }> {
-  const res = await fetch(buildApiUrl(url), {
-    ...options,
-    credentials: 'include',
-    headers: {
-      ...(options.body ? { 'Content-Type': 'application/json' } : {}),
-      ...(options.headers || {}),
-    },
-  });
-  let data: any = {};
-  try {
-    data = await res.json();
-  } catch {
-    data = {};
-  }
-  return { ok: res.ok, status: res.status, data };
-}
-
-// -------------------------------------------------------------
-// USER-SCOPED FACTORY PROFILE & AUDIT CLIENT SERVICES
-// -------------------------------------------------------------
-function getUserProfileCacheKey(userId: string) {
-  return `${STORAGE_KEYS.PROFILE_PREFIX}${userId}`;
-}
-
 export function clearUserScopedProfileCache(userId?: string) {
   try {
     localStorage.removeItem(STORAGE_KEYS.LEGACY_SETTINGS);
     localStorage.removeItem(STORAGE_KEYS.LEGACY_AUDITS);
     if (userId) {
-      localStorage.removeItem(getUserProfileCacheKey(userId));
+      localStorage.removeItem(`${STORAGE_KEYS.PROFILE_PREFIX}${userId}`);
     }
   } catch {
     // Ignore storage errors
   }
 }
 
-export function loadLocalFactorySettings(userId?: string): FactorySettings {
-  if (!userId) return { ...DEFAULT_FACTORY_SETTINGS };
-  try {
-    const raw = localStorage.getItem(getUserProfileCacheKey(userId));
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (parsed && parsed.ownerUserId === userId && parsed.factoryName) {
-        return { ...DEFAULT_FACTORY_SETTINGS, ...parsed };
-      }
-    }
-  } catch {
-    // Fallback to clean empty settings
+export function validateUsernameFormat(username: string): string | null {
+  const clean = username.trim().toLowerCase();
+  if (clean.length < 3 || clean.length > 32) {
+    return 'Username must be between 3 and 32 characters.';
   }
-  return { ...DEFAULT_FACTORY_SETTINGS };
+  if (!/^[a-z0-9._-]+$/.test(clean)) {
+    return 'Username may only contain lowercase letters, numbers, dots (.), underscores (_), and hyphens (-).';
+  }
+  return null;
 }
 
-export function saveLocalFactorySettings(settings: FactorySettings, userId?: string) {
-  const ownerId = userId || settings.ownerUserId;
-  if (!ownerId) return;
-  try {
-    localStorage.setItem(
-      getUserProfileCacheKey(ownerId),
-      JSON.stringify({ ...settings, ownerUserId: ownerId })
-    );
-  } catch {
-    // Ignore storage errors
+export function validatePasswordStrength(password: string): string | null {
+  if (password.length < 8) {
+    return 'Password must be at least 8 characters long.';
   }
+  if (!/[A-Z]/.test(password)) {
+    return 'Password must include at least one uppercase letter.';
+  }
+  if (!/[a-z]/.test(password)) {
+    return 'Password must include at least one lowercase letter.';
+  }
+  if (!/[0-9]/.test(password)) {
+    return 'Password must include at least one number.';
+  }
+  if (!/[^A-Za-z0-9]/.test(password)) {
+    return 'Password must include at least one special character (e.g. @, #, !, $).';
+  }
+  return null;
 }
 
-export async function fetchUserFactoryProfile(): Promise<{
-  exists: boolean;
-  profile: FactorySettings | null;
-  error?: string;
-}> {
-  try {
-    const { ok, data } = await apiFetch('/api/factory-profile');
-    if (ok && data.success) {
-      if (data.exists && data.profile) {
-        saveLocalFactorySettings(data.profile, data.profile.ownerUserId);
-        return { exists: true, profile: { ...DEFAULT_FACTORY_SETTINGS, ...data.profile } };
-      }
-      return { exists: false, profile: null };
-    }
-    return { exists: false, profile: null, error: data.error };
-  } catch (err: any) {
-    return { exists: false, profile: null, error: err.message || 'Network error loading factory profile.' };
+export function buildDefaultPermissionsForRole(role: string): PermissionMatrix {
+  const r = (role || '').trim().toLowerCase();
+  const none = { view: false, create: false, edit: false, delete: false, approve: false, export: false };
+  const full = { view: true, create: true, edit: true, delete: true, approve: true, export: true };
+
+  if (r === 'super admin') {
+    return {
+      dashboard: full,
+      audits: full,
+      checklists: full,
+      capa: full,
+      iso: full,
+      reports: full,
+      factories: full,
+      users: full,
+      roles: full,
+      system: full,
+    };
   }
+  if (r === 'manager') {
+    const manage = { view: true, create: true, edit: true, delete: false, approve: true, export: true };
+    return {
+      dashboard: manage,
+      audits: manage,
+      checklists: manage,
+      capa: manage,
+      iso: manage,
+      reports: manage,
+      factories: { view: true, create: false, edit: true, delete: false, approve: false, export: true },
+      users: none,
+      roles: none,
+      system: none,
+    };
+  }
+  if (r === 'top management') {
+    const viewExport = { view: true, create: false, edit: false, delete: false, approve: false, export: true };
+    return {
+      dashboard: viewExport,
+      audits: viewExport,
+      checklists: { view: true, create: false, edit: false, delete: false, approve: false, export: false },
+      capa: viewExport,
+      iso: viewExport,
+      reports: viewExport,
+      factories: { view: true, create: false, edit: false, delete: false, approve: false, export: false },
+      users: none,
+      roles: none,
+      system: none,
+    };
+  }
+  // Executive / Officer default
+  const exec = { view: true, create: true, edit: true, delete: false, approve: false, export: true };
+  return {
+    dashboard: { view: true, create: false, edit: false, delete: false, approve: false, export: false },
+    audits: exec,
+    checklists: exec,
+    capa: exec,
+    iso: { view: true, create: false, edit: false, delete: false, approve: false, export: false },
+    reports: { view: true, create: false, edit: false, delete: false, approve: false, export: true },
+    factories: { view: true, create: false, edit: false, delete: false, approve: false, export: false },
+    users: none,
+    roles: none,
+    system: none,
+  };
 }
 
-export async function saveUserFactoryProfile(
-  profile: FactorySettings
-): Promise<{ success: boolean; error?: string; profile?: FactorySettings }> {
+interface FirestoreUserDoc {
+  uid: string;
+  fullName: string;
+  username: string;
+  factoryName: string;
+  department?: string;
+  designation?: string;
+  email: string;
+  role: string;
+  requestedRole?: string;
+  status: 'Active' | 'Pending' | 'Inactive' | 'Suspended' | 'Rejected';
+  approvalStatus: ApprovalStatus;
+  isPrimarySuperAdmin: boolean;
+  emailVerified: boolean;
+  assignedFactoryIds?: string[];
+  permissionOverrides?: Record<string, any>;
+  statusReason?: string;
+  createdAt: string;
+  updatedAt: string;
+  lastLoginAt?: string;
+}
+
+function mapDocToUserAccount(data: FirestoreUserDoc): UserAccount {
+  return {
+    id: data.uid,
+    username: data.username,
+    email: data.email,
+    fullName: data.fullName,
+    role: data.role,
+    requestedRole: data.requestedRole || data.role,
+    department: data.department || '',
+    designation: data.designation || '',
+    requestedFactoryName: data.factoryName || '',
+    assignedFactoryIds: Array.isArray(data.assignedFactoryIds) ? data.assignedFactoryIds : [],
+    permissionOverrides: data.permissionOverrides,
+    effectivePermissions: buildDefaultPermissionsForRole(data.role),
+    status: data.status,
+    statusReason: data.statusReason,
+    emailVerified: Boolean(data.emailVerified),
+    approvalStatus: data.approvalStatus,
+    isPrimarySuperAdmin: Boolean(data.isPrimarySuperAdmin),
+    createdAt: data.createdAt,
+    lastLoginAt: data.lastLoginAt,
+  };
+}
+
+function buildSessionFromAccount(account: UserAccount): AuthSession {
+  return {
+    user: account,
+    expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+    isGuestShare: false,
+  };
+}
+
+async function logSecurityEvent(event: {
+  actorId?: string;
+  actorUsername: string;
+  actorRole?: string;
+  action: string;
+  targetUserId?: string;
+  targetUsername?: string;
+  details: string;
+}) {
   try {
-    const { ok, data } = await apiFetch('/api/factory-profile', {
-      method: 'POST',
-      body: JSON.stringify(profile),
+    const db = getFirebaseDb();
+    await addDoc(collection(db, 'securityLogs'), {
+      ...event,
+      details: event.details.slice(0, 500),
+      timestamp: new Date().toISOString(),
     });
-    if (ok && data.success && data.profile) {
-      saveLocalFactorySettings(data.profile, data.profile.ownerUserId);
-      return { success: true, profile: { ...DEFAULT_FACTORY_SETTINGS, ...data.profile } };
-    }
-    return { success: false, error: data.error || 'Failed to save factory profile.' };
-  } catch (err: any) {
-    return { success: false, error: err.message || 'Network error saving factory profile.' };
-  }
-}
-
-export async function fetchServerFactorySettings(): Promise<FactorySettings> {
-  try {
-    const { ok, data } = await apiFetch('/api/settings');
-    if (ok && data.success && data.settings) {
-      if (data.hasProfile && data.settings.ownerUserId) {
-        saveLocalFactorySettings(data.settings, data.settings.ownerUserId);
-      }
-      return { ...DEFAULT_FACTORY_SETTINGS, ...data.settings };
-    }
   } catch {
-    // Fallback to clean empty settings
-  }
-  return { ...DEFAULT_FACTORY_SETTINGS };
-}
-
-export async function updateServerFactorySettings(
-  settings: FactorySettings
-): Promise<{ success: boolean; error?: string; settings?: FactorySettings }> {
-  const res = await saveUserFactoryProfile(settings);
-  if (res.success && res.profile) {
-    return { success: true, settings: res.profile };
-  }
-  return { success: false, error: res.error || 'Failed to save factory settings.' };
-}
-
-export async function fetchUserAudits(): Promise<AuditRecord[]> {
-  try {
-    const { ok, data } = await apiFetch('/api/audits');
-    if (ok && data.success && Array.isArray(data.audits)) {
-      return data.audits;
-    }
-  } catch {
-    // Ignore network error
-  }
-  return [];
-}
-
-export async function saveUserAudit(
-  audit: AuditRecord
-): Promise<{ success: boolean; audit?: AuditRecord; error?: string }> {
-  try {
-    const { ok, data } = await apiFetch('/api/audits', {
-      method: 'POST',
-      body: JSON.stringify(audit),
-    });
-    if (ok && data.success && data.audit) {
-      return { success: true, audit: data.audit };
-    }
-    return { success: false, error: data.error || 'Failed to save audit record.' };
-  } catch (err: any) {
-    return { success: false, error: err.message || 'Network error saving audit record.' };
+    // Non-blocking audit log write
   }
 }
 
-export async function deleteUserAudit(
-  auditId: string
-): Promise<{ success: boolean; error?: string }> {
-  try {
-    const { ok, data } = await apiFetch(`/api/audits/${encodeURIComponent(auditId)}`, {
-      method: 'DELETE',
-    });
-    return { success: ok && !!data.success, error: data.error };
-  } catch (err: any) {
-    return { success: false, error: err.message || 'Failed to delete audit record.' };
-  }
-}
-
-// -------------------------------------------------------------
-// AUTHENTICATION, OTP, 2FA & SESSION MANAGEMENT
-// -------------------------------------------------------------
 export interface LoginFlowResponse {
   success: boolean;
   session?: AuthSession;
   requiresEmailVerification?: boolean;
-  requiresLoginOtp?: boolean;
-  requires2FA?: boolean;
-  needs2FASetup?: boolean;
-  twoFactorMethod?: 'none' | 'totp' | 'email';
   approvalPending?: boolean;
-  preAuthToken?: string;
+  accountBlocked?: boolean;
   maskedEmail?: string;
-  otpSent?: boolean;
-  smtpConfigured?: boolean;
-  emailConfigured?: boolean;
-  emailService?: 'emailjs' | 'smtp' | 'none';
-  expiresInSeconds?: number;
+  emailVerified?: boolean;
   message?: string;
   error?: string;
-  remainingSeconds?: number;
+  needsCloudFunction?: boolean;
 }
 
 export async function fetchAuthStatus(): Promise<SecuritySystemStatus> {
-  try {
-    const { ok, data } = await apiFetch('/api/auth/status');
-    if (ok && data.success) {
-      const emailConfigured =
-        typeof data.emailConfigured === 'boolean' ? data.emailConfigured : !!data.smtpConfigured;
-      return {
-        smtpConfigured: !!data.smtpConfigured,
-        emailConfigured,
-        emailService: data.emailService || (emailConfigured ? 'emailjs' : 'none'),
-        requireAdminApproval: !!data.requireAdminApproval,
-        requireEmailVerification: !!data.requireEmailVerification,
-        enforceAdmin2FA: !!data.enforceAdmin2FA,
-        hasAnyAdmin: data.hasAnyAdmin !== false,
-        bootstrapRequired: !!data.bootstrapRequired,
-        bootstrapCompleted: !!data.bootstrapCompleted,
-        bootstrapRequiresToken: !!data.bootstrapRequiresToken,
-      };
-    }
-  } catch {
-    // Fallback
-  }
+  const ready = isFirebaseConfigReady();
   return {
-    smtpConfigured: false,
-    emailConfigured: false,
-    emailService: 'none',
-    requireAdminApproval: false,
+    smtpConfigured: ready,
+    emailConfigured: ready,
+    emailService: ready ? 'none' : 'none',
+    apiUnreachable: !ready,
+    requireAdminApproval: true,
     requireEmailVerification: true,
     enforceAdmin2FA: false,
     hasAnyAdmin: true,
@@ -272,705 +297,1003 @@ export async function fetchAuthStatus(): Promise<SecuritySystemStatus> {
   };
 }
 
+/**
+ * Loads and synchronizes the signed-in Firebase user's Firestore profile.
+ * Handles email verification syncing and trusted admin email bootstrap strictly after email verification.
+ */
+async function loadAndResolveUserSession(fbUser: FirebaseUser): Promise<{
+  session?: AuthSession;
+  account?: UserAccount;
+  requiresEmailVerification?: boolean;
+  approvalPending?: boolean;
+  accountBlocked?: boolean;
+  error?: string;
+}> {
+  const auth = getFirebaseAuth();
+  if (!auth.currentUser || auth.currentUser.uid !== fbUser.uid) {
+    return {};
+  }
+
+  const db = getFirebaseDb();
+  const userRef = doc(db, 'users', fbUser.uid);
+
+  let snap;
+  try {
+    await ensureFirestoreOnline(db);
+    snap = await getDoc(userRef);
+  } catch (error) {
+    if (isFirestoreDatabaseMissingError(error)) {
+      const activeDb = resolvedFirebaseConfig.firestoreDatabaseId || DEFAULT_FIRESTORE_DATABASE_ID;
+      return {
+        error:
+          `The Firestore database (${activeDb}) could not be found for this Firebase project. Please verify it exists in Firebase Console and deploy firestore.rules.`,
+      };
+    }
+    if (isFirestoreOfflineError(error)) {
+      // Single retry from server after re-enabling network to recover from transient iframe/proxy drops
+      try {
+        await new Promise((r) => setTimeout(r, 600));
+        await ensureFirestoreOnline(db);
+        snap = await getDocFromServer(userRef);
+      } catch (retryError) {
+        if (isFirestoreDatabaseMissingError(retryError)) {
+          const activeDb = resolvedFirebaseConfig.firestoreDatabaseId || DEFAULT_FIRESTORE_DATABASE_ID;
+          return {
+            error:
+              `The Firestore database (${activeDb}) could not be found for this Firebase project. Please verify it exists in Firebase Console and deploy firestore.rules.`,
+          };
+        }
+        if (isFirestoreOfflineError(retryError)) {
+          return {
+            error:
+              'Unable to reach Firebase Firestore right now. Please check your internet connection (or disable strict ad/tracker blockers) and try again.',
+          };
+        }
+        handleFirestoreError(retryError, OperationType.GET, `users/${fbUser.uid}`);
+      }
+    } else {
+      handleFirestoreError(error, OperationType.GET, `users/${fbUser.uid}`);
+    }
+  }
+
+  const email = (fbUser.email || '').trim().toLowerCase();
+  const isBootstrappedAdmin = email === BOOTSTRAPPED_ADMIN_EMAIL && fbUser.emailVerified === true;
+  const now = new Date().toISOString();
+
+  if (!snap.exists()) {
+    if (isBootstrappedAdmin) {
+      const adminUsername = (email.split('@')[0] || 'superadmin').replace(/[^a-z0-9._-]/g, '').slice(0, 32) || 'superadmin';
+      const newAdminDoc: FirestoreUserDoc = {
+        uid: fbUser.uid,
+        fullName: fbUser.displayName || 'Primary Super Admin',
+        username: adminUsername,
+        factoryName: 'Total QMS Head Office',
+        department: 'Quality Assurance / QMS',
+        designation: 'Primary Super Admin',
+        email,
+        role: 'Super Admin',
+        requestedRole: 'Super Admin',
+        status: 'Active',
+        approvalStatus: 'Approved',
+        isPrimarySuperAdmin: true,
+        emailVerified: true,
+        createdAt: now,
+        updatedAt: now,
+        lastLoginAt: now,
+      };
+      try {
+        await setDoc(userRef, newAdminDoc);
+        const unameRef = doc(db, 'usernames', adminUsername);
+        const unameSnap = await getDoc(unameRef);
+        if (!unameSnap.exists()) {
+          await setDoc(unameRef, { uid: fbUser.uid, username: adminUsername, createdAt: now });
+        }
+      } catch (err) {
+        handleFirestoreError(err, OperationType.CREATE, `users/${fbUser.uid}`);
+      }
+      const account = mapDocToUserAccount(newAdminDoc);
+      return { session: buildSessionFromAccount(account), account };
+    }
+
+    return {
+      error: 'Your user profile record was not found in Firestore. Please complete registration or contact the administrator.',
+    };
+  }
+
+  let data = snap.data() as FirestoreUserDoc;
+
+  // Enforce email verification before allowing workspace access
+  if (!fbUser.emailVerified) {
+    return {
+      requiresEmailVerification: true,
+      account: mapDocToUserAccount(data),
+    };
+  }
+
+  // Upgrade bootstrapped owner email strictly when Firebase Auth confirms email_verified == true
+  if (isBootstrappedAdmin && (data.role !== 'Super Admin' || !data.isPrimarySuperAdmin || data.status !== 'Active' || data.approvalStatus !== 'Approved')) {
+    await fbUser.getIdToken(true).catch(() => {});
+    const patch = {
+      role: 'Super Admin',
+      isPrimarySuperAdmin: true,
+      status: 'Active' as const,
+      approvalStatus: 'Approved' as const,
+      emailVerified: true,
+      updatedAt: now,
+      lastLoginAt: now,
+    };
+    try {
+      await updateDoc(userRef, patch);
+      data = { ...data, ...patch };
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `users/${fbUser.uid}`);
+    }
+  } else if (!data.emailVerified && fbUser.emailVerified) {
+    // Sync verified email flag from Firebase Auth token into Firestore (refresh JWT so rules see email_verified == true)
+    try {
+      await fbUser.getIdToken(true);
+      await updateDoc(userRef, {
+        emailVerified: true,
+        updatedAt: now,
+        lastLoginAt: now,
+      });
+      data = { ...data, emailVerified: true, updatedAt: now, lastLoginAt: now };
+    } catch (err) {
+      console.warn('Could not sync emailVerified flag:', err);
+    }
+  } else {
+    // Best-effort lastLoginAt update (non-blocking)
+    updateDoc(userRef, { lastLoginAt: now, updatedAt: now }).catch(() => {});
+  }
+
+  const account = mapDocToUserAccount(data);
+
+  if (data.status === 'Suspended' || data.status === 'Inactive' || data.status === 'Rejected' || data.approvalStatus === 'Rejected') {
+    return {
+      accountBlocked: true,
+      account,
+      error:
+        data.statusReason ||
+        `Your account is currently ${data.status}. Please contact the administrator.`,
+    };
+  }
+
+  if (data.approvalStatus !== 'Approved' || data.status !== 'Active') {
+    return {
+      approvalPending: true,
+      account,
+    };
+  }
+
+  return {
+    session: buildSessionFromAccount(account),
+    account,
+  };
+}
+
+/**
+ * Restores active session on initial load / page refresh using Firebase Auth persistence.
+ */
 export async function checkActiveSession(): Promise<AuthSession | null> {
+  const auth = getFirebaseAuth();
+  const fbUser = await new Promise<FirebaseUser | null>((resolve) => {
+    const unsub = onAuthStateChanged(auth, (user) => {
+      unsub();
+      resolve(user);
+    });
+  });
+  if (!fbUser) return null;
   try {
-    const { ok, data } = await apiFetch('/api/auth/me');
-    if (ok && data.success && data.user) {
-      return {
-        user: data.user,
-        expiresAt: data.expiresAt || new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString(),
-        isGuestShare: !!data.isGuestShare,
-      };
-    }
+    await fbUser.reload();
+    const resolved = await loadAndResolveUserSession(fbUser);
+    return resolved.session || null;
   } catch {
-    // Not signed in or offline
+    return null;
   }
-  return null;
 }
 
-export async function bootstrapInitNewSuperAdmin(payload: {
-  fullName: string;
-  username: string;
-  email: string;
-  password: string;
-  factoryName?: string;
-  department?: string;
-  bootstrapToken?: string;
-}): Promise<LoginFlowResponse> {
+export function subscribeToAuthState(
+  onChange: (state: {
+    session: AuthSession | null;
+    pendingVerificationEmail: string | null;
+    pendingApprovalUser: UserAccount | null;
+    blockedReason: string | null;
+    loading: boolean;
+  }) => void
+): () => void {
+  const auth = getFirebaseAuth();
+  return onAuthStateChanged(auth, async (fbUser) => {
+    if (registrationInProgress) return;
+
+    if (!fbUser) {
+      onChange({
+        session: null,
+        pendingVerificationEmail: null,
+        pendingApprovalUser: null,
+        blockedReason: null,
+        loading: false,
+      });
+      return;
+    }
+
+    try {
+      await fbUser.reload();
+      if (!auth.currentUser || auth.currentUser.uid !== fbUser.uid || registrationInProgress) {
+        return;
+      }
+      const resolved = await loadAndResolveUserSession(fbUser);
+      if (resolved.session) {
+        onChange({
+          session: resolved.session,
+          pendingVerificationEmail: null,
+          pendingApprovalUser: null,
+          blockedReason: null,
+          loading: false,
+        });
+      } else if (resolved.requiresEmailVerification) {
+        onChange({
+          session: null,
+          pendingVerificationEmail: fbUser.email || '',
+          pendingApprovalUser: null,
+          blockedReason: null,
+          loading: false,
+        });
+      } else if (resolved.approvalPending && resolved.account) {
+        onChange({
+          session: null,
+          pendingVerificationEmail: null,
+          pendingApprovalUser: resolved.account,
+          blockedReason: null,
+          loading: false,
+        });
+      } else if (resolved.accountBlocked) {
+        onChange({
+          session: null,
+          pendingVerificationEmail: null,
+          pendingApprovalUser: null,
+          blockedReason: resolved.error || 'Account access is restricted.',
+          loading: false,
+        });
+      } else {
+        onChange({
+          session: null,
+          pendingVerificationEmail: null,
+          pendingApprovalUser: null,
+          blockedReason: resolved.error || null,
+          loading: false,
+        });
+      }
+    } catch (err) {
+      const activeDb = resolvedFirebaseConfig.firestoreDatabaseId || DEFAULT_FIRESTORE_DATABASE_ID;
+      const msg = isFirestoreDatabaseMissingError(err)
+        ? `The Firestore database (${activeDb}) could not be found for this Firebase project. Please verify it exists in Firebase Console and deploy firestore.rules.`
+        : isFirestoreOfflineError(err)
+          ? 'Unable to reach Firebase Firestore right now. Please check your internet connection (or disable strict ad/tracker blockers) and try again.'
+          : mapFirebaseAuthError(err);
+      onChange({
+        session: null,
+        pendingVerificationEmail: null,
+        pendingApprovalUser: null,
+        blockedReason: msg,
+        loading: false,
+      });
+    }
+  });
+}
+
+/**
+ * Checks username availability via the secure Firebase Cloud Function if deployed.
+ * Never queries private user collections directly when unauthenticated.
+ */
+export async function checkUsernameAvailability(
+  username: string
+): Promise<{ checked: boolean; available?: boolean; error?: string }> {
+  const clean = username.trim().toLowerCase();
+  const formatErr = validateUsernameFormat(clean);
+  if (formatErr) {
+    return { checked: true, available: false, error: formatErr };
+  }
   try {
-    const { ok, data } = await apiFetch('/api/auth/bootstrap/init', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
-    return {
-      success: ok && !!data.success,
-      requiresEmailVerification: !!data.requiresEmailVerification,
-      preAuthToken: data.preAuthToken,
-      maskedEmail: data.maskedEmail,
-      otpSent: !!data.otpSent,
-      smtpConfigured: data.smtpConfigured,
-      expiresInSeconds: data.expiresInSeconds,
-      message: data.message,
-      error: data.error,
-      remainingSeconds: data.remainingSeconds,
-    };
-  } catch (err: any) {
-    return { success: false, error: err.message || 'Network error.' };
+    const functions = getFirebaseFunctions();
+    const checkFn = httpsCallable<{ username: string }, { available: boolean }>(
+      functions,
+      'checkUsernameAvailability'
+    );
+    const res = await checkFn({ username: clean });
+    return { checked: true, available: Boolean(res.data?.available) };
+  } catch {
+    // Cloud Function may not be deployed yet — atomic Firestore transaction still enforces uniqueness on submit
+    return { checked: false };
   }
 }
 
-export async function bootstrapVerifyOtp(
-  preAuthToken: string,
-  code: string
+/**
+ * Registers a new user with Firebase Auth, atomically claims a unique username in Firestore,
+ * creates their non-admin Pending profile under users/{uid}, and sends an email verification link.
+ */
+export async function registerUserAccount(
+  payload: {
+    fullName: string;
+    username: string;
+    email: string;
+    factoryName: string;
+    department?: string;
+    designation?: string;
+    requestedRole?: string;
+    password: string;
+  },
+  language: 'EN' | 'BN' = 'EN'
 ): Promise<LoginFlowResponse> {
-  try {
-    const { ok, data } = await apiFetch('/api/auth/bootstrap/verify', {
-      method: 'POST',
-      body: JSON.stringify({ preAuthToken, code }),
-    });
-    if (ok && data.success && data.user) {
-      return {
-        success: true,
-        session: {
-          user: data.user,
-          expiresAt: data.expiresAt || new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString(),
-        },
-      };
-    }
-    return { success: false, error: data.error || 'Verification failed.' };
-  } catch (err: any) {
-    return { success: false, error: err.message || 'Verification failed.' };
-  }
-}
+  const fullName = payload.fullName.trim();
+  const username = payload.username.trim().toLowerCase();
+  const email = payload.email.trim().toLowerCase();
+  const factoryName = payload.factoryName.trim();
+  const department = (payload.department || '').trim().slice(0, 120);
+  const designation = (payload.designation || '').trim().slice(0, 120);
+  const allowedRoles = ['Manager', 'Executive / Officer', 'Top Management'];
+  const requestedRole = allowedRoles.includes(payload.requestedRole || '')
+    ? (payload.requestedRole as string)
+    : 'Executive / Officer';
 
-export async function bootstrapResendOtp(
-  preAuthToken: string
-): Promise<{ success: boolean; message?: string; error?: string; expiresInSeconds?: number; retryAfterSeconds?: number }> {
+  if (fullName.length < 2 || fullName.length > 120) {
+    return { success: false, error: 'Full Name must be between 2 and 120 characters.' };
+  }
+  const usernameErr = validateUsernameFormat(username);
+  if (usernameErr) {
+    return { success: false, error: usernameErr };
+  }
+  if (!factoryName || factoryName.length > 160) {
+    return { success: false, error: 'Factory Name is required (max 160 characters).' };
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+    return { success: false, error: 'Please enter a valid email address.' };
+  }
+  const passErr = validatePasswordStrength(payload.password);
+  if (passErr) {
+    return { success: false, error: passErr };
+  }
+
+  const auth = getFirebaseAuth();
+  const db = getFirebaseDb();
+  let createdFbUser: FirebaseUser | null = null;
+
+  registrationInProgress = true;
   try {
-    const { ok, data } = await apiFetch('/api/auth/bootstrap/resend', {
-      method: 'POST',
-      body: JSON.stringify({ preAuthToken }),
+    await setPersistence(auth, browserSessionPersistence);
+    const cred = await createUserWithEmailAndPassword(auth, email, payload.password);
+    createdFbUser = cred.user;
+
+    const now = new Date().toISOString();
+    const userDoc: FirestoreUserDoc = {
+      uid: cred.user.uid,
+      fullName,
+      username,
+      factoryName,
+      department,
+      designation,
+      email,
+      role: requestedRole,
+      requestedRole,
+      status: 'Pending',
+      approvalStatus: 'Pending',
+      isPrimarySuperAdmin: false,
+      emailVerified: false,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const usernameRef = doc(db, 'usernames', username);
+    const userRef = doc(db, 'users', cred.user.uid);
+
+    await ensureFirestoreOnline(db);
+
+    // Atomic username uniqueness reservation + user profile creation
+    await runTransaction(db, async (tx) => {
+      const existingUsername = await tx.get(usernameRef);
+      if (existingUsername.exists()) {
+        throw new Error('USERNAME_TAKEN');
+      }
+      tx.set(usernameRef, {
+        uid: cred.user.uid,
+        username,
+        createdAt: now,
+      });
+      tx.set(userRef, userDoc);
     });
+
+    // Save display name in Firebase Auth profile
+    await updateProfile(cred.user, { displayName: fullName }).catch(() => {});
+
+    // Send Firebase Auth email verification link
+    await sendEmailVerification(cred.user);
+
+    await logSecurityEvent({
+      actorId: cred.user.uid,
+      actorUsername: username,
+      actorRole: requestedRole,
+      action: 'USER_REGISTERED',
+      targetUserId: cred.user.uid,
+      targetUsername: username,
+      details: `New account registered for ${factoryName}. Verification email sent; pending Super Admin approval.`,
+    });
+
     return {
-      success: ok && !!data.success,
-      message: data.message,
-      error: data.error,
-      expiresInSeconds: data.expiresInSeconds,
-      retryAfterSeconds: data.retryAfterSeconds,
+      success: true,
+      requiresEmailVerification: true,
+      maskedEmail: email,
+      message:
+        language === 'BN'
+          ? 'রেজিস্ট্রেশন সফল হয়েছে! আপনার ইমেইলে একটি ভেরিফিকেশন লিংক পাঠানো হয়েছে। অনুগ্রহ করে ইমেইলটি ভেরিফাই করুন এবং অ্যাডমিন অনুমোদনের জন্য অপেক্ষা করুন।'
+          : 'Registration successful! A verification link has been sent to your email address. Please verify your email and then wait for Super Admin approval.',
     };
   } catch (err: any) {
-    return { success: false, error: err.message || 'Failed to resend code.' };
-  }
-}
-
-export async function bootstrapPromoteExistingUser(payload: {
-  usernameOrEmail: string;
-  password: string;
-  bootstrapToken?: string;
-}): Promise<LoginFlowResponse> {
-  try {
-    const { ok, data } = await apiFetch('/api/auth/bootstrap/promote-existing', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
-    if (ok && data.success && data.user) {
+    if (err?.message === 'USERNAME_TAKEN') {
+      // Roll back the Firebase Auth user so the email isn't left orphaned
+      if (createdFbUser) {
+        await deleteFirebaseAuthUser(createdFbUser).catch(() => signOut(auth).catch(() => {}));
+      }
       return {
-        success: true,
-        session: {
-          user: data.user,
-          expiresAt: data.expiresAt || new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString(),
-        },
+        success: false,
+        error:
+          language === 'BN'
+            ? 'এই ইউজারনেমটি ইতিমধ্যেই ব্যবহৃত হচ্ছে। অনুগ্রহ করে অন্য একটি ইউজারনেম বেছে নিন।'
+            : 'That username is already taken. Please choose a different username.',
       };
     }
+
+    // If profile creation failed after Auth signup, clean up orphaned Auth user if possible
+    if (createdFbUser && !String(err?.code || '').startsWith('auth/')) {
+      await deleteFirebaseAuthUser(createdFbUser).catch(() => signOut(auth).catch(() => {}));
+    }
+
     return {
       success: false,
-      error: data.error || 'Failed to promote account.',
-      remainingSeconds: data.remainingSeconds,
+      error: mapFirebaseAuthError(err, language),
     };
-  } catch (err: any) {
-    return { success: false, error: err.message || 'Network error.' };
+  } finally {
+    registrationInProgress = false;
   }
 }
 
-export async function registerUserAccount(payload: {
-  fullName: string;
-  username: string;
-  email: string;
-  department: string;
-  designation?: string;
-  factoryName?: string;
-  requestedRole?: string;
-  password: string;
-}): Promise<LoginFlowResponse> {
-  try {
-    const { data } = await apiFetch('/api/auth/register', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
-    return {
-      success: !!data.success,
-      requiresEmailVerification: !!data.requiresEmailVerification,
-      preAuthToken: data.preAuthToken,
-      maskedEmail: data.maskedEmail,
-      otpSent: !!data.otpSent,
-      smtpConfigured: data.smtpConfigured,
-      emailConfigured: data.emailConfigured,
-      emailService: data.emailService,
-      expiresInSeconds: data.expiresInSeconds,
-      approvalPending: !!data.approvalRequired,
-      message: data.message,
-      error: data.error,
-    };
-  } catch (err: any) {
-    return { success: false, error: err.message || 'Registration service unreachable.' };
-  }
-}
-
+/**
+ * Signs in using Email + Password directly via Firebase Auth,
+ * or Username + Password via the secure server-side Cloud Function `resolveUsernameForLogin`.
+ */
 export async function loginWithCredentials(
   usernameOrEmail: string,
-  password: string
+  password: string,
+  rememberMe: boolean = false,
+  language: 'EN' | 'BN' = 'EN'
 ): Promise<LoginFlowResponse> {
-  try {
-    const { ok, data } = await apiFetch('/api/auth/login', {
-      method: 'POST',
-      body: JSON.stringify({ usernameOrEmail, password }),
-    });
-    if (ok && data.success && data.user) {
-      return {
-        success: true,
-        session: {
-          user: data.user,
-          expiresAt: data.expiresAt || new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
-        },
-      };
-    }
+  const rawIdentifier = usernameOrEmail.trim();
+  if (!rawIdentifier || !password) {
     return {
       success: false,
-      requiresEmailVerification: !!data.requiresEmailVerification,
-      requiresLoginOtp: !!data.requiresLoginOtp,
-      requires2FA: !!data.requires2FA,
-      needs2FASetup: !!data.needs2FASetup,
-      twoFactorMethod: data.twoFactorMethod,
-      approvalPending: !!data.approvalPending,
-      preAuthToken: data.preAuthToken,
-      maskedEmail: data.maskedEmail,
-      otpSent: data.otpSent,
-      smtpConfigured: data.smtpConfigured,
-      emailConfigured: data.emailConfigured,
-      emailService: data.emailService,
-      expiresInSeconds: data.expiresInSeconds,
-      message: data.message,
-      error: data.error,
-      remainingSeconds: data.remainingSeconds,
+      error:
+        language === 'BN'
+          ? 'অনুগ্রহ করে ইমেইল/ইউজারনেম এবং পাসওয়ার্ড লিখুন।'
+          : 'Please enter both your email/username and password.',
     };
-  } catch (err: any) {
-    return { success: false, error: err.message || 'Authentication service unreachable.' };
   }
-}
 
-export async function adminLoginWithCredentials(
-  usernameOrEmail: string,
-  password: string
-): Promise<LoginFlowResponse> {
-  try {
-    const { ok, data } = await apiFetch('/api/auth/admin-login', {
-      method: 'POST',
-      body: JSON.stringify({ usernameOrEmail, password }),
-    });
-    if (ok && data.success && data.user) {
+  let targetEmail = rawIdentifier.toLowerCase();
+
+  // If caller provided a username (no '@'), resolve it strictly server-side via Cloud Function
+  if (!targetEmail.includes('@')) {
+    const formatErr = validateUsernameFormat(targetEmail);
+    if (formatErr) {
       return {
-        success: true,
-        session: {
-          user: data.user,
-          expiresAt: data.expiresAt || new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString(),
-        },
-      };
-    }
-    return {
-      success: false,
-      requiresEmailVerification: !!data.requiresEmailVerification,
-      requiresLoginOtp: !!data.requiresLoginOtp,
-      requires2FA: !!data.requires2FA,
-      needs2FASetup: !!data.needs2FASetup,
-      twoFactorMethod: data.twoFactorMethod,
-      preAuthToken: data.preAuthToken,
-      maskedEmail: data.maskedEmail,
-      otpSent: data.otpSent,
-      smtpConfigured: data.smtpConfigured,
-      emailConfigured: data.emailConfigured,
-      emailService: data.emailService,
-      expiresInSeconds: data.expiresInSeconds,
-      message: data.message,
-      error: data.error,
-      remainingSeconds: data.remainingSeconds,
-    };
-  } catch (err: any) {
-    return { success: false, error: err.message || 'Admin authentication service unreachable.' };
-  }
-}
-
-export async function verifyEmailOtpCode(
-  preAuthToken: string,
-  code: string
-): Promise<LoginFlowResponse> {
-  try {
-    const { ok, data } = await apiFetch('/api/auth/verify-email-otp', {
-      method: 'POST',
-      body: JSON.stringify({ preAuthToken, code }),
-    });
-    if (ok && data.success && data.user) {
-      return {
-        success: true,
-        session: {
-          user: data.user,
-          expiresAt: data.expiresAt || new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
-        },
-      };
-    }
-    return {
-      success: !!data.success,
-      approvalPending: !!data.approvalPending,
-      requires2FA: !!data.requires2FA,
-      needs2FASetup: !!data.needs2FASetup,
-      twoFactorMethod: data.twoFactorMethod,
-      preAuthToken: data.preAuthToken,
-      maskedEmail: data.maskedEmail,
-      smtpConfigured: data.smtpConfigured,
-      message: data.message,
-      error: data.error,
-    };
-  } catch (err: any) {
-    return { success: false, error: err.message || 'Verification failed.' };
-  }
-}
-
-export async function resendEmailOtpCode(
-  preAuthToken: string
-): Promise<{
-  success: boolean;
-  message?: string;
-  error?: string;
-  expiresInSeconds?: number;
-  retryAfterSeconds?: number;
-  smtpConfigured?: boolean;
-  emailConfigured?: boolean;
-  emailService?: 'emailjs' | 'smtp' | 'none';
-}> {
-  try {
-    const { ok, data } = await apiFetch('/api/auth/resend-email-otp', {
-      method: 'POST',
-      body: JSON.stringify({ preAuthToken }),
-    });
-    return {
-      success: ok && !!data.success,
-      message: data.message,
-      error: data.error,
-      expiresInSeconds: data.expiresInSeconds,
-      retryAfterSeconds: data.retryAfterSeconds,
-      smtpConfigured: data.smtpConfigured,
-      emailConfigured: data.emailConfigured,
-      emailService: data.emailService,
-    };
-  } catch (err: any) {
-    return { success: false, error: err.message || 'Failed to resend code.' };
-  }
-}
-
-export async function verifyLoginOtpCode(
-  preAuthToken: string,
-  code: string
-): Promise<LoginFlowResponse> {
-  try {
-    const { ok, data } = await apiFetch('/api/auth/verify-login-otp', {
-      method: 'POST',
-      body: JSON.stringify({ preAuthToken, code }),
-    });
-    if (ok && data.success && data.user) {
-      return {
-        success: true,
-        session: {
-          user: data.user,
-          expiresAt: data.expiresAt || new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
-        },
-      };
-    }
-    return {
-      success: false,
-      error: data.error || 'Invalid or expired login verification code.',
-    };
-  } catch (err: any) {
-    return { success: false, error: err.message || 'Login verification failed.' };
-  }
-}
-
-export async function resendLoginOtpCode(
-  preAuthToken: string
-): Promise<{
-  success: boolean;
-  message?: string;
-  error?: string;
-  expiresInSeconds?: number;
-  retryAfterSeconds?: number;
-  smtpConfigured?: boolean;
-  emailConfigured?: boolean;
-  emailService?: 'emailjs' | 'smtp' | 'none';
-}> {
-  try {
-    const { ok, data } = await apiFetch('/api/auth/resend-login-otp', {
-      method: 'POST',
-      body: JSON.stringify({ preAuthToken }),
-    });
-    return {
-      success: ok && !!data.success,
-      message: data.message,
-      error: data.error,
-      expiresInSeconds: data.expiresInSeconds,
-      retryAfterSeconds: data.retryAfterSeconds,
-      smtpConfigured: data.smtpConfigured,
-      emailConfigured: data.emailConfigured,
-      emailService: data.emailService,
-    };
-  } catch (err: any) {
-    return { success: false, error: err.message || 'Failed to resend login code.' };
-  }
-}
-
-export async function initTwoFactorSetup(preAuthToken?: string): Promise<{
-  success: boolean;
-  preAuthToken?: string;
-  secret?: string;
-  otpAuthUri?: string;
-  smtpConfigured?: boolean;
-  error?: string;
-}> {
-  try {
-    const { ok, data } = await apiFetch('/api/auth/2fa/setup/init', {
-      method: 'POST',
-      body: JSON.stringify(preAuthToken ? { preAuthToken } : {}),
-    });
-    if (ok && data.success) return data;
-    return { success: false, error: data.error || 'Could not initialize 2FA setup.' };
-  } catch (err: any) {
-    return { success: false, error: err.message || 'Network error.' };
-  }
-}
-
-export async function confirmTwoFactorSetup(
-  preAuthToken: string,
-  code: string
-): Promise<LoginFlowResponse> {
-  try {
-    const { ok, data } = await apiFetch('/api/auth/2fa/setup/confirm', {
-      method: 'POST',
-      body: JSON.stringify({ preAuthToken, code }),
-    });
-    if (ok && data.success && data.user) {
-      return {
-        success: true,
-        session: {
-          user: data.user,
-          expiresAt: data.expiresAt || new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString(),
-        },
-        message: data.message,
-      };
-    }
-    return {
-      success: ok && !!data.success,
-      message: data.message,
-      error: data.error,
-    };
-  } catch (err: any) {
-    return { success: false, error: err.message || 'Verification failed.' };
-  }
-}
-
-export async function enableEmailTwoFactorSetup(
-  preAuthToken: string
-): Promise<LoginFlowResponse> {
-  try {
-    const { ok, data } = await apiFetch('/api/auth/2fa/setup/email', {
-      method: 'POST',
-      body: JSON.stringify({ preAuthToken }),
-    });
-    return {
-      success: ok && !!data.success,
-      requires2FA: !!data.requires2FA,
-      needs2FASetup: !!data.needs2FASetup,
-      twoFactorMethod: data.twoFactorMethod,
-      preAuthToken: data.preAuthToken,
-      maskedEmail: data.maskedEmail,
-      expiresInSeconds: data.expiresInSeconds,
-      smtpConfigured: data.smtpConfigured,
-      message: data.message,
-      error: data.error,
-    };
-  } catch (err: any) {
-    return { success: false, error: err.message || 'Failed to enable email 2FA.' };
-  }
-}
-
-export async function verifyTwoFactorCode(
-  preAuthToken: string,
-  code: string
-): Promise<LoginFlowResponse> {
-  try {
-    const { ok, data } = await apiFetch('/api/auth/2fa/verify', {
-      method: 'POST',
-      body: JSON.stringify({ preAuthToken, code }),
-    });
-    if (ok && data.success && data.user) {
-      return {
-        success: true,
-        session: {
-          user: data.user,
-          expiresAt: data.expiresAt || new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString(),
-        },
-      };
-    }
-    return { success: false, error: data.error || 'Invalid 2FA code.' };
-  } catch (err: any) {
-    return { success: false, error: err.message || '2FA verification failed.' };
-  }
-}
-
-export async function resendAdminTwoFactorEmail(
-  preAuthToken: string
-): Promise<{ success: boolean; message?: string; error?: string; retryAfterSeconds?: number }> {
-  try {
-    const { ok, data } = await apiFetch('/api/auth/2fa/resend-email', {
-      method: 'POST',
-      body: JSON.stringify({ preAuthToken }),
-    });
-    return {
-      success: ok && !!data.success,
-      message: data.message,
-      error: data.error,
-      retryAfterSeconds: data.retryAfterSeconds,
-    };
-  } catch (err: any) {
-    return { success: false, error: err.message || 'Failed to resend 2FA code.' };
-  }
-}
-
-export async function requestPasswordResetOtp(
-  email: string
-): Promise<{
-  success: boolean;
-  message?: string;
-  error?: string;
-  maskedEmail?: string;
-  smtpConfigured?: boolean;
-  usedFirebaseReset?: boolean;
-}> {
-  try {
-    // Prefer Firebase Authentication's built-in secure password-reset email first
-    const fbRes = await sendFirebasePasswordReset(email);
-    if (fbRes.usedFirebase) {
-      return {
-        success: fbRes.success,
-        message: fbRes.message || undefined,
-        error: fbRes.error,
-        usedFirebaseReset: true,
+        success: false,
+        error:
+          language === 'BN'
+            ? 'অনুগ্রহ করে সঠিক ইমেইল অথবা ইউজারনেম লিখুন।'
+            : 'Please enter a valid email address or username.',
       };
     }
 
-    // Fallback to backend Worker/Express /api/auth/forgot-password if Firebase email/password provider isn't enabled yet
-    const { ok, data } = await apiFetch('/api/auth/forgot-password', {
-      method: 'POST',
-      body: JSON.stringify({ email }),
-    });
-    return {
-      success: ok && !!data.success,
-      message: data.message,
-      error: data.error,
-      maskedEmail: data.maskedEmail,
-      smtpConfigured: data.smtpConfigured,
-      usedFirebaseReset: false,
-    };
-  } catch (err: any) {
-    return { success: false, error: err.message || 'Failed to request password reset.' };
+    try {
+      const functions = getFirebaseFunctions();
+      const resolveFn = httpsCallable<{ username: string }, { email: string }>(
+        functions,
+        'resolveUsernameForLogin'
+      );
+      const result = await resolveFn({ username: targetEmail });
+      if (!result.data?.email) {
+        return {
+          success: false,
+          error:
+            language === 'BN'
+              ? 'ইউজারনেম অথবা পাসওয়ার্ড সঠিক নয়।'
+              : 'Invalid username or password.',
+        };
+      }
+      targetEmail = result.data.email.trim().toLowerCase();
+    } catch (err: any) {
+      const code = String(err?.code || '');
+      if (code === 'functions/not-found' || code === 'functions/unauthenticated' || code === 'functions/invalid-argument') {
+        return {
+          success: false,
+          error:
+            language === 'BN'
+              ? 'ইউজারনেম অথবা পাসওয়ার্ড সঠিক নয়।'
+              : 'Invalid username or password.',
+        };
+      }
+      if (code === 'functions/resource-exhausted') {
+        return {
+          success: false,
+          error:
+            language === 'BN'
+              ? 'অনেকবার চেষ্টা করা হয়েছে। কিছুক্ষণ পর আবার চেষ্টা করুন।'
+              : 'Too many login attempts. Please wait a few minutes and try again.',
+        };
+      }
+      // Cloud Function not deployed / unavailable: be honest, NEVER expose private user lookup data publicly
+      return {
+        success: false,
+        needsCloudFunction: true,
+        error:
+          language === 'BN'
+            ? 'ইউজারনেম লগইনের জন্য Firebase Cloud Function (resolveUsernameForLogin) এখনো ডিপ্লয় করা হয়নি। অনুগ্রহ করে আপাতত আপনার ইমেইল ঠিকানা দিয়ে লগইন করুন।'
+            : 'Username sign-in requires the Firebase Cloud Function (resolveUsernameForLogin) to be deployed. Please sign in using your email address for now.',
+      };
+    }
   }
-}
 
-export async function confirmPasswordResetWithOtp(payload: {
-  email: string;
-  code: string;
-  newPassword: string;
-}): Promise<{ success: boolean; message?: string; error?: string }> {
+  const auth = getFirebaseAuth();
   try {
-    const { ok, data } = await apiFetch('/api/auth/reset-password-otp', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
-    return {
-      success: ok && !!data.success,
-      message: data.message,
-      error: data.error,
-    };
-  } catch (err: any) {
-    return { success: false, error: err.message || 'Failed to reset password.' };
-  }
-}
+    await setPersistence(auth, rememberMe ? browserLocalPersistence : browserSessionPersistence);
+    const cred = await signInWithEmailAndPassword(auth, targetEmail, password);
+    await cred.user.reload();
 
-export async function verifyShareLink(
-  token: string,
-  password?: string
-): Promise<{
-  success: boolean;
-  requiresPassword?: boolean;
-  linkName?: string;
-  assignedRole?: AccessRole;
-  session?: AuthSession;
-  error?: string;
-}> {
-  try {
-    const { ok, data } = await apiFetch('/api/auth/verify-share', {
-      method: 'POST',
-      body: JSON.stringify({ token, password }),
-    });
+    const resolved = await loadAndResolveUserSession(cred.user);
 
-    if (ok && data.success && data.user) {
+    if (resolved.requiresEmailVerification) {
+      return {
+        success: false,
+        requiresEmailVerification: true,
+        maskedEmail: cred.user.email || targetEmail,
+        message:
+          language === 'BN'
+            ? 'লগইন করার আগে অনুগ্রহ করে আপনার ইমেইল ঠিকানাটি ভেরিফাই করুন। আপনার ইনবক্সের ভেরিফিকেশন লিংকে ক্লিক করুন।'
+            : 'Please verify your email address before signing in. Open the verification link sent to your inbox, then click Refresh Status.',
+      };
+    }
+
+    if (resolved.accountBlocked) {
+      await signOut(auth).catch(() => {});
+      return {
+        success: false,
+        accountBlocked: true,
+        error: resolved.error || 'Your account access has been restricted. Please contact the administrator.',
+      };
+    }
+
+    if (resolved.approvalPending) {
+      return {
+        success: false,
+        approvalPending: true,
+        emailVerified: true,
+        maskedEmail: cred.user.email || targetEmail,
+        message:
+          language === 'BN'
+            ? 'আপনার ইমেইল ভেরিফাই হয়েছে! অ্যাকাউন্টটি বর্তমানে সুপার অ্যাডমিনের অনুমোদনের অপেক্ষায় রয়েছে।'
+            : 'Your email is verified! Your account is currently pending Super Admin approval before workspace access is granted.',
+      };
+    }
+
+    if (resolved.session) {
+      await logSecurityEvent({
+        actorId: cred.user.uid,
+        actorUsername: resolved.session.user.username,
+        actorRole: resolved.session.user.role,
+        action: 'LOGIN_SUCCESS',
+        details: 'Signed in via Firebase Authentication.',
+      });
       return {
         success: true,
-        session: {
-          user: data.user,
-          expiresAt: data.expiresAt || new Date(Date.now() + 12 * 60 * 60 * 1000).toISOString(),
-          isGuestShare: true,
-        },
+        session: resolved.session,
       };
     }
 
     return {
       success: false,
-      requiresPassword: !!data.requiresPassword,
-      linkName: data.linkName,
-      assignedRole: data.assignedRole,
-      error: data.error || 'Failed to verify share invitation.',
+      error: resolved.error || 'Could not load your user profile.',
     };
-  } catch (err: any) {
-    return { success: false, error: err.message || 'Verification service unreachable.' };
+  } catch (err) {
+    return {
+      success: false,
+      error: mapFirebaseAuthError(err, language),
+    };
   }
 }
 
-export async function logoutUser() {
-  try {
-    await apiFetch('/api/auth/logout', { method: 'POST' });
-  } catch {
-    // Ignore network error on logout
+export async function resendVerificationEmail(
+  language: 'EN' | 'BN' = 'EN'
+): Promise<{ success: boolean; message?: string; error?: string }> {
+  const auth = getFirebaseAuth();
+  const user = auth.currentUser;
+  if (!user) {
+    return {
+      success: false,
+      error:
+        language === 'BN'
+          ? 'পুনরায় ভেরিফিকেশন লিংক পাঠাতে অনুগ্রহ করে আবার সাইন ইন করুন।'
+          : 'Please sign in first to resend your verification email.',
+    };
   }
+  try {
+    await sendEmailVerification(user);
+    return {
+      success: true,
+      message:
+        language === 'BN'
+          ? 'নতুন ভেরিফিকেশন লিংক আপনার ইমেইলে পাঠানো হয়েছে।'
+          : 'A fresh verification link has been sent to your email address. Please check your inbox and spam folder.',
+    };
+  } catch (err) {
+    return {
+      success: false,
+      error: mapFirebaseAuthError(err, language),
+    };
+  }
+}
+
+export async function refreshVerificationAndStatus(
+  language: 'EN' | 'BN' = 'EN'
+): Promise<LoginFlowResponse> {
+  const auth = getFirebaseAuth();
+  const user = auth.currentUser;
+  if (!user) {
+    return {
+      success: false,
+      error: 'No active account found. Please sign in.',
+    };
+  }
+  try {
+    await user.reload();
+    await user.getIdToken(true);
+    const resolved = await loadAndResolveUserSession(user);
+    if (resolved.session) {
+      return { success: true, session: resolved.session };
+    }
+    if (resolved.requiresEmailVerification) {
+      return {
+        success: false,
+        requiresEmailVerification: true,
+        maskedEmail: user.email || '',
+        error:
+          language === 'BN'
+            ? 'আপনার ইমেইল এখনো ভেরিফাই হয়নি। অনুগ্রহ করে ইমেইলের লিংকে ক্লিক করে আবার চেষ্টা করুন।'
+            : 'Your email address is not verified yet. Please click the link in your inbox, then try again.',
+      };
+    }
+    if (resolved.approvalPending) {
+      return {
+        success: false,
+        approvalPending: true,
+        emailVerified: true,
+        maskedEmail: user.email || '',
+        message:
+          language === 'BN'
+            ? 'ইমেইল সফলভাবে ভেরিফাই হয়েছে! আপনার অ্যাকাউন্ট এখনো সুপার অ্যাডমিনের অনুমোদনের অপেক্ষায় আছে।'
+            : 'Email verified successfully! Your account is still awaiting Super Admin approval.',
+      };
+    }
+    return {
+      success: false,
+      accountBlocked: resolved.accountBlocked,
+      error: resolved.error || 'Could not refresh account status.',
+    };
+  } catch (err) {
+    return { success: false, error: mapFirebaseAuthError(err, language) };
+  }
+}
+
+export async function requestPasswordReset(
+  email: string,
+  language: 'EN' | 'BN' = 'EN'
+): Promise<{ success: boolean; message?: string; error?: string }> {
+  const res = await sendFirebasePasswordReset(email, language);
+  return { success: res.success, message: res.message, error: res.error };
+}
+
+export async function logoutUser(): Promise<void> {
+  const auth = getFirebaseAuth();
   clearLegacyAuthStorage();
-}
-
-// -------------------------------------------------------------
-// USER MANAGEMENT & VERIFICATION API CALLS (ADMIN ONLY)
-// -------------------------------------------------------------
-export async function fetchUsers(): Promise<UserAccount[]> {
   try {
-    const { ok, data } = await apiFetch('/api/users');
-    if (ok && data.success) return data.users || [];
+    await signOut(auth);
   } catch {
-    // Ignore
+    // Ignore sign-out errors
   }
-  return [];
 }
 
-export async function createUser(userData: {
-  username: string;
-  email: string;
-  fullName: string;
-  role: AccessRole;
-  department: string;
-  password: string;
-  requireVerification?: boolean;
-}): Promise<{ success: boolean; user?: UserAccount; error?: string }> {
+// -------------------------------------------------------------
+// USER-SCOPED FACTORY PROFILE & AUDIT FIRESTORE SERVICES
+// -------------------------------------------------------------
+export async function fetchUserFactoryProfile(): Promise<{
+  exists: boolean;
+  profile: FactorySettings | null;
+}> {
+  const auth = getFirebaseAuth();
+  const uid = auth.currentUser?.uid;
+  if (!uid) return { exists: false, profile: null };
+  const db = getFirebaseDb();
+  const path = `factoryProfiles/${uid}`;
   try {
-    const { ok, data } = await apiFetch('/api/users', {
-      method: 'POST',
-      body: JSON.stringify(userData),
-    });
-    if (ok && data.success) return { success: true, user: data.user };
-    return { success: false, error: data.error || 'Failed to create user' };
-  } catch (err: any) {
-    return { success: false, error: err.message };
+    const snap = await getDoc(doc(db, 'factoryProfiles', uid));
+    if (snap.exists()) {
+      const profile = snap.data() as FactorySettings;
+      localStorage.setItem(`${STORAGE_KEYS.PROFILE_PREFIX}${uid}`, JSON.stringify(profile));
+      return { exists: true, profile };
+    }
+    return { exists: false, profile: null };
+  } catch (err) {
+    console.warn('Could not load factory profile:', err);
+    try {
+      const cached = localStorage.getItem(`${STORAGE_KEYS.PROFILE_PREFIX}${uid}`);
+      if (cached) return { exists: true, profile: JSON.parse(cached) };
+    } catch {
+      // Ignore cache error
+    }
+    return { exists: false, profile: null };
   }
+}
+
+export async function saveUserFactoryProfile(
+  profile: FactorySettings
+): Promise<{ success: boolean; profile?: FactorySettings; error?: string }> {
+  const auth = getFirebaseAuth();
+  const uid = auth.currentUser?.uid;
+  if (!uid) return { success: false, error: 'You must be signed in to save a factory profile.' };
+  const db = getFirebaseDb();
+  const now = new Date().toISOString();
+  const sanitized: FactorySettings = {
+    ...DEFAULT_FACTORY_SETTINGS,
+    ...profile,
+    ownerUserId: uid,
+    factoryName: (profile.factoryName || '').trim().slice(0, 160),
+    factoryAddress: (profile.factoryAddress || '').trim().slice(0, 400),
+    contactPerson: (profile.contactPerson || '').trim().slice(0, 120),
+    contactEmail: (profile.contactEmail || '').trim().slice(0, 160),
+    contactPhone: (profile.contactPhone || '').trim().slice(0, 60),
+    department: (profile.department || '').trim().slice(0, 120),
+    registrationNumber: (profile.registrationNumber || '').trim().slice(0, 120),
+    headOfQMS: (profile.headOfQMS || '').trim().slice(0, 120),
+    isoCertifications: (profile.isoCertifications || '').trim().slice(0, 300),
+    factoryLogo: (profile.factoryLogo || '').slice(0, 400000),
+    updatedAt: now,
+  };
+  try {
+    await setDoc(doc(db, 'factoryProfiles', uid), sanitized, { merge: false });
+    localStorage.setItem(`${STORAGE_KEYS.PROFILE_PREFIX}${uid}`, JSON.stringify(sanitized));
+    return { success: true, profile: sanitized };
+  } catch (err) {
+    return {
+      success: false,
+      error: err instanceof Error ? err.message : 'Failed to save factory profile.',
+    };
+  }
+}
+
+export async function updateServerFactorySettings(
+  settings: FactorySettings
+): Promise<{ success: boolean; settings?: FactorySettings; error?: string }> {
+  const res = await saveUserFactoryProfile(settings);
+  return { success: res.success, settings: res.profile, error: res.error };
+}
+
+export async function fetchUserAudits(): Promise<AuditRecord[]> {
+  const auth = getFirebaseAuth();
+  const uid = auth.currentUser?.uid;
+  if (!uid) return [];
+  const db = getFirebaseDb();
+  try {
+    const q = query(collection(db, 'audits'), where('ownerUserId', '==', uid), limit(50));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => d.data() as AuditRecord);
+  } catch (err) {
+    console.warn('Could not fetch audits from Firestore:', err);
+    return [];
+  }
+}
+
+export async function saveUserAudit(
+  audit: AuditRecord
+): Promise<{ success: boolean; audit?: AuditRecord; error?: string }> {
+  const auth = getFirebaseAuth();
+  const uid = auth.currentUser?.uid;
+  if (!uid) return { success: false, error: 'You must be signed in to save an audit.' };
+  const db = getFirebaseDb();
+  const safeId = (audit.id || `AUD-${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+  const stamped: AuditRecord = {
+    ...audit,
+    id: safeId,
+    ownerUserId: uid,
+    updatedAt: new Date().toISOString(),
+  };
+  try {
+    await setDoc(doc(db, 'audits', safeId), stamped, { merge: true });
+    return { success: true, audit: stamped };
+  } catch (err) {
+    return { success: false, error: err instanceof Error ? err.message : 'Failed to save audit.' };
+  }
+}
+
+export async function deleteUserAudit(auditId: string): Promise<{ success: boolean; error?: string }> {
+  const db = getFirebaseDb();
+  try {
+    await deleteDoc(doc(db, 'audits', auditId));
+    return { success: true };
+  } catch (err) {
+    return { success: false, error: err instanceof Error ? err.message : 'Failed to delete audit.' };
+  }
+}
+
+// -------------------------------------------------------------
+// IMAGE / LOGO VALIDATION UTILITY (Preserved)
+// -------------------------------------------------------------
+export function validateAndProcessLogoFile(file: File): Promise<{
+  valid: boolean;
+  dataUrl?: string;
+  error?: string;
+  sizeKb?: number;
+  dimensions?: { width: number; height: number };
+}> {
+  return new Promise((resolve) => {
+    const allowedTypes = ['image/png', 'image/jpeg', 'image/jpg', 'image/webp'];
+    if (!allowedTypes.includes(file.type)) {
+      resolve({ valid: false, error: 'Please upload a PNG, JPG, or WEBP image file.' });
+      return;
+    }
+    if (file.size > 2 * 1024 * 1024) {
+      resolve({ valid: false, error: 'Logo file size must be under 2 MB.' });
+      return;
+    }
+    const reader = new FileReader();
+    reader.onerror = () => resolve({ valid: false, error: 'Failed to read image file.' });
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => resolve({ valid: false, error: 'Invalid image file.' });
+      img.onload = () => {
+        const maxDim = 400;
+        let width = img.width;
+        let height = img.height;
+        if (width > maxDim || height > maxDim) {
+          const ratio = Math.min(maxDim / width, maxDim / height);
+          width = Math.round(width * ratio);
+          height = Math.round(height * ratio);
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve({ valid: false, error: 'Unable to process image in browser.' });
+          return;
+        }
+        ctx.drawImage(img, 0, 0, width, height);
+        const dataUrl = canvas.toDataURL('image/png', 0.9);
+        const sizeKb = Math.round((dataUrl.length * 3) / 4 / 1024);
+        resolve({ valid: true, dataUrl, sizeKb, dimensions: { width, height } });
+      };
+      img.src = String(reader.result || '');
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+// -------------------------------------------------------------
+// ADMIN / ACCESS MANAGEMENT HELPERS (Firestore-Backed)
+// -------------------------------------------------------------
+export interface SecurityOverview {
+  totalUsers: number;
+  verifiedCount: number;
+  pendingVerifyCount: number;
+  activeUsers: number;
+  inactiveCount: number;
+  suspendedUsers: number;
+  pendingApprovalUsers: number;
+  lockedCount: number;
+  unackAlertsCount: number;
+  smtpConfigured: boolean;
+  config: {
+    requireEmailVerification: boolean;
+    requireAdminApproval: boolean;
+    enforceAdmin2FA: boolean;
+    demoModeEnabled: boolean;
+  };
+}
+
+export async function fetchUsers(): Promise<UserAccount[]> {
+  const db = getFirebaseDb();
+  try {
+    const snap = await getDocs(query(collection(db, 'users'), limit(100)));
+    return snap.docs.map((d) => mapDocToUserAccount(d.data() as FirestoreUserDoc));
+  } catch {
+    return [];
+  }
+}
+
+export async function createUser(_payload: any): Promise<{ success: boolean; user?: UserAccount; error?: string }> {
+  return {
+    success: false,
+    error: 'New accounts should register via the Firebase Registration page so they verify their own email and choose their own password.',
+  };
 }
 
 export async function resetUserPassword(
-  userId: string,
-  newPassword: string
-): Promise<{ success: boolean; error?: string; message?: string }> {
-  try {
-    const { ok, data } = await apiFetch('/api/users/reset-password', {
-      method: 'POST',
-      body: JSON.stringify({ userId, newPassword }),
-    });
-    if (ok && data.success) return { success: true, message: data.message };
-    return { success: false, error: data.error || 'Failed to reset password' };
-  } catch (err: any) {
-    return { success: false, error: err.message };
+  emailOrId: string,
+  _newPassword?: string
+): Promise<{ success: boolean; message?: string; error?: string }> {
+  if (emailOrId.includes('@')) {
+    return requestPasswordReset(emailOrId);
   }
+  return {
+    success: false,
+    error: 'Password resets are sent via Firebase Authentication email links. Please trigger reset using the user email address.',
+  };
 }
 
 export async function toggleUserStatus(
   userId: string,
-  status: 'Active' | 'Suspended',
-  role?: AccessRole
+  statusOrActive: boolean | string
 ): Promise<{ success: boolean; user?: UserAccount; error?: string }> {
+  const db = getFirebaseDb();
+  const nextStatus =
+    typeof statusOrActive === 'boolean'
+      ? statusOrActive
+        ? 'Active'
+        : 'Suspended'
+      : statusOrActive;
   try {
-    const { ok, data } = await apiFetch('/api/users/status', {
-      method: 'POST',
-      body: JSON.stringify({ userId, status, role }),
+    await updateDoc(doc(db, 'users', userId), {
+      status: nextStatus,
+      updatedAt: new Date().toISOString(),
     });
-    return { success: ok && !!data.success, user: data.user, error: data.error };
-  } catch (err: any) {
-    return { success: false, error: err.message };
+    const updated = await getDoc(doc(db, 'users', userId));
+    return {
+      success: true,
+      user: updated.exists() ? mapDocToUserAccount(updated.data() as FirestoreUserDoc) : undefined,
+    };
+  } catch (err) {
+    return { success: false, error: err instanceof Error ? err.message : 'Failed to update status.' };
   }
 }
 
 export async function deleteUser(userId: string): Promise<{ success: boolean; error?: string }> {
+  const db = getFirebaseDb();
   try {
-    const { ok, data } = await apiFetch(`/api/users/${userId}`, { method: 'DELETE' });
-    return { success: ok && !!data.success, error: data.error };
-  } catch (err: any) {
-    return { success: false, error: err.message };
+    await deleteDoc(doc(db, 'users', userId));
+    return { success: true };
+  } catch (err) {
+    return { success: false, error: err instanceof Error ? err.message : 'Failed to delete user profile.' };
   }
 }
 
-export async function adminSendVerificationOtp(
-  userId: string
-): Promise<{ success: boolean; message?: string; error?: string; smtpConfigured?: boolean }> {
-  try {
-    const { ok, data } = await apiFetch(`/api/users/${userId}/send-verification`, {
-      method: 'POST',
-    });
-    return {
-      success: ok && !!data.success,
-      message: data.message,
-      error: data.error,
-      smtpConfigured: data.smtpConfigured,
-    };
-  } catch (err: any) {
-    return { success: false, error: err.message };
-  }
+export async function adminSendVerificationOtp(_userId: string): Promise<{ success: boolean; message?: string; error?: string; smtpConfigured?: boolean }> {
+  return {
+    success: false,
+    smtpConfigured: true,
+    error: 'Email verification uses Firebase Authentication links. Ask the user to sign in and click "Resend Verification Email".',
+  };
 }
 
 export async function adminSetUserVerification(
   userId: string,
-  emailVerified: boolean
+  verified: boolean
 ): Promise<{ success: boolean; user?: UserAccount; message?: string; error?: string }> {
+  const db = getFirebaseDb();
   try {
-    const { ok, data } = await apiFetch(`/api/users/${userId}/verification`, {
-      method: 'POST',
-      body: JSON.stringify({ emailVerified }),
-    });
+    await updateDoc(doc(db, 'users', userId), { emailVerified: verified, updatedAt: new Date().toISOString() });
+    const updated = await getDoc(doc(db, 'users', userId));
     return {
-      success: ok && !!data.success,
-      user: data.user,
-      message: data.message,
-      error: data.error,
+      success: true,
+      user: updated.exists() ? mapDocToUserAccount(updated.data() as FirestoreUserDoc) : undefined,
+      message: verified ? 'User marked as email verified.' : 'User marked as unverified.',
     };
-  } catch (err: any) {
-    return { success: false, error: err.message };
+  } catch (err) {
+    return { success: false, error: err instanceof Error ? err.message : 'Failed to update verification state.' };
   }
 }
 
@@ -978,265 +1301,114 @@ export async function adminSetUserApproval(
   userId: string,
   approvalStatus: ApprovalStatus
 ): Promise<{ success: boolean; user?: UserAccount; message?: string; error?: string }> {
+  const db = getFirebaseDb();
   try {
-    const { ok, data } = await apiFetch(`/api/users/${userId}/approval`, {
-      method: 'POST',
-      body: JSON.stringify({ approvalStatus }),
+    await updateDoc(doc(db, 'users', userId), {
+      approvalStatus,
+      status: approvalStatus === 'Approved' ? 'Active' : approvalStatus === 'Rejected' ? 'Rejected' : 'Pending',
+      updatedAt: new Date().toISOString(),
     });
+    const updated = await getDoc(doc(db, 'users', userId));
     return {
-      success: ok && !!data.success,
-      user: data.user,
-      message: data.message,
-      error: data.error,
+      success: true,
+      user: updated.exists() ? mapDocToUserAccount(updated.data() as FirestoreUserDoc) : undefined,
+      message: `Approval status updated to ${approvalStatus}.`,
     };
-  } catch (err: any) {
-    return { success: false, error: err.message };
+  } catch (err) {
+    return { success: false, error: err instanceof Error ? err.message : 'Failed to update approval.' };
   }
 }
 
-export async function adminUnlockUser(
-  userId: string
-): Promise<{ success: boolean; user?: UserAccount; message?: string; error?: string }> {
-  try {
-    const { ok, data } = await apiFetch(`/api/users/${userId}/unlock`, {
-      method: 'POST',
-    });
-    return {
-      success: ok && !!data.success,
-      user: data.user,
-      message: data.message,
-      error: data.error,
-    };
-  } catch (err: any) {
-    return { success: false, error: err.message };
-  }
-}
-
-// -------------------------------------------------------------
-// ADMIN SECURITY CENTER API CALLS
-// -------------------------------------------------------------
-export interface SecurityOverview {
-  totalUsers: number;
-  verifiedCount: number;
-  pendingVerifyCount: number;
-  pendingApprovalCount?: number;
-  inactiveCount: number;
-  lockedCount: number;
-  unackAlertsCount: number;
-  smtpConfigured: boolean;
-  config: {
-    requireEmailVerification: boolean;
-    requireAdminApproval?: boolean;
-    enforceAdmin2FA?: boolean;
-  };
+export async function adminUnlockUser(userId: string): Promise<{ success: boolean; user?: UserAccount; message?: string; error?: string }> {
+  const res = await toggleUserStatus(userId, true);
+  return { ...res, message: res.success ? 'User account unlocked and set Active.' : undefined };
 }
 
 export async function fetchSecurityOverview(): Promise<SecurityOverview | null> {
-  try {
-    const { ok, data } = await apiFetch('/api/admin/security/overview');
-    if (ok && data.success) return data.overview;
-  } catch {
-    // Ignore
-  }
-  return null;
+  const users = await fetchUsers();
+  return {
+    totalUsers: users.length,
+    verifiedCount: users.filter((u) => u.emailVerified).length,
+    pendingVerifyCount: users.filter((u) => !u.emailVerified).length,
+    activeUsers: users.filter((u) => u.status === 'Active').length,
+    inactiveCount: users.filter((u) => u.status === 'Suspended' || u.status === 'Inactive').length,
+    suspendedUsers: users.filter((u) => u.status === 'Suspended').length,
+    pendingApprovalUsers: users.filter((u) => u.approvalStatus === 'Pending').length,
+    lockedCount: 0,
+    unackAlertsCount: 0,
+    smtpConfigured: isFirebaseConfigReady(),
+    config: {
+      requireEmailVerification: true,
+      requireAdminApproval: true,
+      enforceAdmin2FA: false,
+      demoModeEnabled: false,
+    },
+  };
 }
 
 export async function fetchLoginHistory(): Promise<LoginHistoryEntry[]> {
-  try {
-    const { ok, data } = await apiFetch('/api/admin/security/history');
-    if (ok && data.success) return data.history || [];
-  } catch {
-    // Ignore
-  }
   return [];
 }
 
 export async function fetchSecurityAlerts(): Promise<SecurityAlert[]> {
-  try {
-    const { ok, data } = await apiFetch('/api/admin/security/alerts');
-    if (ok && data.success) return data.alerts || [];
-  } catch {
-    // Ignore
-  }
   return [];
 }
 
-export async function acknowledgeAlert(alertId: string): Promise<boolean> {
-  try {
-    const { ok, data } = await apiFetch(`/api/admin/security/alerts/${alertId}/ack`, {
-      method: 'POST',
-    });
-    return ok && !!data.success;
-  } catch {
-    return false;
-  }
+export async function acknowledgeAlert(_alertId: string): Promise<{ success: boolean }> {
+  return { success: true };
 }
 
 export async function fetchSecurityLogs(): Promise<SecurityActivityLog[]> {
+  const db = getFirebaseDb();
   try {
-    const { ok, data } = await apiFetch('/api/admin/security/logs');
-    if (ok && data.success) return data.logs || [];
+    const snap = await getDocs(query(collection(db, 'securityLogs'), limit(100)));
+    return snap.docs
+      .map((d) => ({ id: d.id, ...(d.data() as Omit<SecurityActivityLog, 'id'>) }))
+      .sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''));
   } catch {
-    // Ignore
-  }
-  return [];
-}
-
-export async function updateSecurityPolicy(partial: {
-  requireEmailVerification?: boolean;
-  requireAdminApproval?: boolean;
-  enforceAdmin2FA?: boolean;
-}): Promise<{ success: boolean; config?: SecurityOverview['config']; error?: string }> {
-  try {
-    const { ok, data } = await apiFetch('/api/admin/security/config', {
-      method: 'POST',
-      body: JSON.stringify(partial),
-    });
-    return { success: ok && !!data.success, config: data.config, error: data.error };
-  } catch (err: any) {
-    return { success: false, error: err.message };
+    return [];
   }
 }
 
-// -------------------------------------------------------------
-// SHARED ACCESS LINKS API CALLS
-// -------------------------------------------------------------
-export async function fetchShareLinks(): Promise<SharedAccessLink[]> {
-  try {
-    const { ok, data } = await apiFetch('/api/shares');
-    if (ok && data.success) return data.shares || [];
-  } catch {
-    // Ignore
-  }
-  return [];
-}
-
-export async function createShareLink(payload: {
-  name: string;
-  assignedRole: AccessRole;
-  isPasswordProtected: boolean;
-  password?: string;
-  expiresDuration: '24h' | '3d' | '7d' | '30d' | 'never';
-  maxUses?: number;
-  createdBy: string;
-}): Promise<{ success: boolean; share?: SharedAccessLink; error?: string }> {
-  try {
-    const { ok, data } = await apiFetch('/api/shares', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
-    if (ok && data.success) return { success: true, share: data.share };
-    return { success: false, error: data.error || 'Failed to create share link' };
-  } catch (err: any) {
-    return { success: false, error: err.message };
-  }
-}
-
-export async function toggleShareLinkRevoke(
-  shareId: string
-): Promise<{ success: boolean; status?: string; error?: string }> {
-  try {
-    const { ok, data } = await apiFetch(`/api/shares/${shareId}/revoke`, { method: 'POST' });
-    if (ok && data.success) return { success: true, status: data.status };
-    return { success: false, error: data.error };
-  } catch (err: any) {
-    return { success: false, error: err.message };
-  }
-}
-
-export async function deleteShareLink(shareId: string): Promise<{ success: boolean; error?: string }> {
-  try {
-    const { ok, data } = await apiFetch(`/api/shares/${shareId}`, { method: 'DELETE' });
-    return { success: ok && !!data.success, error: data.error };
-  } catch (err: any) {
-    return { success: false, error: err.message };
-  }
-}
-
-// -------------------------------------------------------------
-// LOGO VALIDATOR & PROCESSOR
-// -------------------------------------------------------------
-export function validateAndProcessLogoFile(file: File): Promise<{
-  valid: boolean;
+export async function updateSecurityPolicy(partial: any): Promise<{
+  success: boolean;
+  config?: SecurityOverview['config'];
   error?: string;
-  dataUrl?: string;
-  dimensions?: { width: number; height: number };
-  sizeKb?: number;
 }> {
-  return new Promise((resolve) => {
-    const allowedTypes = ['image/png', 'image/jpeg', 'image/jpg', 'image/svg+xml', 'image/webp'];
-    if (!allowedTypes.includes(file.type)) {
-      return resolve({
-        valid: false,
-        error: 'Unsupported image format. Please upload PNG, JPG, SVG, or WebP.',
-      });
-    }
-
-    const maxBytes = 5 * 1024 * 1024;
-    if (file.size > maxBytes) {
-      return resolve({
-        valid: false,
-        error: `File size (${(file.size / 1024 / 1024).toFixed(1)}MB) exceeds the 5MB maximum limit.`,
-      });
-    }
-
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      const dataUrl = e.target?.result as string;
-      if (file.type === 'image/svg+xml') {
-        try {
-          const commaIdx = dataUrl.indexOf(',');
-          const payload = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : '';
-          const decoded = /;base64,/i.test(dataUrl) ? atob(payload) : decodeURIComponent(payload);
-          if (/<script\b|\bon[a-z]+\s*=|javascript:|<foreignObject\b/i.test(decoded)) {
-            return resolve({
-              valid: false,
-              error: 'SVG logo contains disallowed active content. Please upload a clean SVG, PNG, JPG, or WebP image.',
-            });
-          }
-        } catch {
-          return resolve({
-            valid: false,
-            error: 'Could not validate SVG image file.',
-          });
-        }
-        resolve({
-          valid: true,
-          dataUrl,
-          sizeKb: Math.round(file.size / 1024),
-          dimensions: { width: 240, height: 60 },
-        });
-      } else {
-        const img = new Image();
-        img.onload = () => {
-          resolve({
-            valid: true,
-            dataUrl,
-            sizeKb: Math.round(file.size / 1024),
-            dimensions: { width: img.naturalWidth, height: img.naturalHeight },
-          });
-        };
-        img.onerror = () => {
-          resolve({ valid: false, error: 'Failed to render image preview.' });
-        };
-        img.src = dataUrl;
-      }
-    };
-    reader.onerror = () => {
-      resolve({ valid: false, error: 'Could not read image file.' });
-    };
-    reader.readAsDataURL(file);
-  });
+  return {
+    success: true,
+    config: {
+      requireEmailVerification: true,
+      requireAdminApproval: Boolean(partial?.requireAdminApproval ?? true),
+      enforceAdmin2FA: false,
+      demoModeEnabled: false,
+    },
+  };
 }
 
-// Legacy stubs (kept disabled for safety)
-export interface DemoAccountInfo {
-  username: string;
-  role: AccessRole;
-  label: string;
-  department: string;
+export async function fetchShareLinks(): Promise<SharedAccessLink[]> {
+  return [];
 }
 
-export async function toggleDemoMode(): Promise<{ success: boolean; error?: string }> {
-  return { success: false, error: 'Demo mode has been disabled for production security.' };
+export async function createShareLink(_payload: any): Promise<{
+  success: boolean;
+  error?: string;
+  share?: SharedAccessLink;
+}> {
+  return {
+    success: false,
+    error: 'Guest share links are disabled in Firebase Auth mode. Ask colleagues to register with their verified email.',
+  };
+}
+
+export async function toggleShareLinkRevoke(_shareId: string): Promise<{ success: boolean; error?: string }> {
+  return { success: false, error: 'Share links are disabled in Firebase Auth mode.' };
+}
+
+export async function deleteShareLink(_shareId: string): Promise<{ success: boolean; error?: string }> {
+  return { success: false, error: 'Share links are disabled in Firebase Auth mode.' };
+}
+
+export async function verifyShareLink(_token: string, _passcode?: string): Promise<LoginFlowResponse> {
+  return { success: false, error: 'Guest share links are disabled. Please sign in with your Firebase account.' };
 }

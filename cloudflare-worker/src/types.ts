@@ -16,6 +16,7 @@ export interface Env {
   OTP_RESEND_COOLDOWN_SECONDS?: string;
   OTP_MAX_VERIFY_ATTEMPTS?: string;
   OTP_MAX_SENDS_PER_WINDOW?: string;
+  SEND_LOGIN_NOTIFICATION?: string;
 }
 
 export type OtpPurpose = 'email_verify' | 'login_verify' | 'password_reset';

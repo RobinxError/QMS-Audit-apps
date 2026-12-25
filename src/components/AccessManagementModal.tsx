@@ -567,12 +567,12 @@ export const AccessManagementModal: React.FC<AccessManagementModalProps> = ({
                   </div>
                 </div>
 
-                {/* EmailJS Status Warning */}
+                {/* Email Verification Service Status */}
                 {overview && !overview.smtpConfigured && (
                   <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 flex items-start space-x-2">
                     <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                     <div>
-                      <strong>EmailJS Not Configured:</strong> Configure <code className="font-mono">EMAILJS_SERVICE_ID</code>, <code className="font-mono">EMAILJS_TEMPLATE_ID</code>, and <code className="font-mono">EMAILJS_PUBLIC_KEY</code> in server environment variables to send 6-digit registration and login OTP emails automatically.
+                      <strong>Email Verification Unavailable:</strong> Email verification service is temporarily unavailable. Please contact the administrator to verify email delivery settings.
                     </div>
                   </div>
                 )}
@@ -580,11 +580,11 @@ export const AccessManagementModal: React.FC<AccessManagementModalProps> = ({
                 {/* Active Authentication Policy Summary */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 p-3.5 bg-slate-50 border border-slate-200 rounded-xl text-xs">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-slate-800">Registration Email OTP (5 min)</span>
+                    <span className="font-semibold text-slate-800">Registration Email OTP (15 min)</span>
                     <span className="font-mono font-bold text-emerald-700">Enabled</span>
                   </div>
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-slate-800">Login Email OTP (EmailJS)</span>
+                    <span className="font-semibold text-slate-800">Direct Password Login (No Login OTP)</span>
                     <span className="font-mono font-bold text-emerald-700">Enabled</span>
                   </div>
                 </div>
